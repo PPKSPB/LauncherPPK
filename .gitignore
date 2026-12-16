@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.spec
+config.json
+Old_versions/
+Prompt.txt
+SuperVisor_Prompt*.txt
+bug_*.jpg
+bug_*.png
+.vs/
+.vscode/

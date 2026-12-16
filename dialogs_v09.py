@@ -1,0 +1,903 @@
+# -*- coding: utf-8 -*-
+"""
+LauncherPPK v09 — модуль диалоговых окон (dialogs_v09.py).
+Содержит:
+- модальные диалоги с кнопкой «Отмена» строго крайней справа;
+- кастомный выпадающий список выбора действия с защитой от координат (0, 0),
+  открытием вверх у нижнего края экрана и послойным закрытием по Esc;
+- диалог «Назначение кнопки» (14 служб Windows, URL, Обзор файла,
+  редактируемое название кнопки, аргументы запуска, запуск от имени администратора);
+- диалоги «Сброс назначения» и «Уменьшение сетки».
+"""
+
+import os
+import tkinter as tk
+from tkinter import filedialog
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from core_v09 import (
+    KIND_FILE,
+    KIND_SERVICE,
+    KIND_URL,
+    SERVICES,
+    SERVICES_BY_ID,
+    THEMES,
+    derive_file_label,
+    derive_url_label,
+    make_file_slot,
+    make_service_slot,
+    make_url_slot,
+    normalize_url,
+)
+
+# Специальные идентификаторы пунктов в выпадающем списке
+CHOICE_URL = "__url__"
+CHOICE_FILE = "__file__"
+
+FONT_UI = ("Segoe UI", 9)
+FONT_UI_BOLD = ("Segoe UI", 9, "bold")
+
+
+def center_on_parent(win: tk.Toplevel, parent: tk.Misc) -> None:
+    """Центрирует диалог относительно родительского окна без мерцания в (0, 0)."""
+    win.update_idletasks()
+    w = win.winfo_reqwidth()
+    h = win.winfo_reqheight()
+
+    try:
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        pw = parent.winfo_width()
+        ph = parent.winfo_height()
+        x = px + (pw - w) // 2
+        y = py + (ph - h) // 2
+    except Exception:
+        sw = win.winfo_screenwidth()
+        sh = win.winfo_screenheight()
+        x = (sw - w) // 2
+        y = (sh - h) // 2
+
+    sw = win.winfo_screenwidth()
+    sh = win.winfo_screenheight()
+    x = max(8, min(x, sw - w - 8))
+    y = max(8, min(y, sh - h - 40))
+    win.geometry(f"{w}x{h}+{x}+{y}")
+
+
+class CustomDropdownPopup:
+    """
+    Кастомный выпадающий список поверх модального диалога.
+    - Создаётся скрытым (withdraw), позиционируется строго после update_idletasks();
+    - Автоматически открывается вверх, если снизу экрана недостаточно места;
+    - Закрывается по первому нажатию Esc, не закрывая родительский диалог.
+    """
+
+    def __init__(
+        self,
+        parent_dialog: tk.Toplevel,
+        anchor_widget: tk.Widget,
+        items: List[Dict[str, Any]],
+        selected_key: str,
+        theme: Dict[str, str],
+        on_select: Callable[[str], None],
+        on_close: Callable[[], None],
+    ) -> None:
+        self.parent = parent_dialog
+        self.anchor = anchor_widget
+        self.items = items
+        self.selected_key = selected_key
+        self.theme = theme
+        self.on_select = on_select
+        self.on_close = on_close
+        self._closed = False
+
+        self.popup = tk.Toplevel(parent_dialog)
+        self.popup.withdraw()
+        self.popup.overrideredirect(True)
+        self.popup.configure(bg=theme["border"], padx=1, pady=1)
+
+        inner = tk.Frame(self.popup, bg=theme["popup_bg"])
+        inner.pack(fill="both", expand=True)
+
+        # Прокручиваемая область (на случай компактного экрана)
+        max_visible = min(len(items), 12)
+        row_h = 25
+        list_h = max_visible * row_h
+
+        self.canvas = tk.Canvas(
+            inner,
+            height=list_h,
+            bg=theme["popup_bg"],
+            highlightthickness=0,
+            bd=0,
+        )
+        self.scrollbar = tk.Scrollbar(
+            inner,
+            orient="vertical",
+            command=self.canvas.yview,
+        )
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        if len(items) > max_visible:
+            self.scrollbar.pack(side="right", fill="y")
+
+        self.list_frame = tk.Frame(self.canvas, bg=theme["popup_bg"])
+        self._win_id = self.canvas.create_window((0, 0), window=self.list_frame, anchor="nw")
+
+        self.row_labels: List[Tuple[tk.Label, Dict[str, Any]]] = []
+        for item in items:
+            key = item["key"]
+            text = item["text"]
+            disabled = bool(item.get("disabled", False))
+            is_sep_before = bool(item.get("sep_before", False))
+
+            if is_sep_before:
+                sep = tk.Frame(self.list_frame, height=1, bg=theme["border"])
+                sep.pack(fill="x", padx=4, pady=2)
+
+            fg_color = theme["fg_disabled"] if disabled else theme["fg"]
+            bg_color = theme["popup_hover"] if (key == selected_key and not disabled) else theme["popup_bg"]
+
+            lbl = tk.Label(
+                self.list_frame,
+                text="  " + text,
+                anchor="w",
+                font=FONT_UI_BOLD if key == selected_key else FONT_UI,
+                fg=fg_color,
+                bg=bg_color,
+                height=1,
+                pady=3,
+                cursor="arrow" if disabled else "hand2",
+            )
+            lbl.pack(fill="x")
+            self.row_labels.append((lbl, item))
+
+            if not disabled:
+                lbl.bind("<Enter>", lambda e, w=lbl: w.configure(bg=self.theme["popup_hover"]))
+                lbl.bind(
+                    "<Leave>",
+                    lambda e, w=lbl, k=key: w.configure(
+                        bg=self.theme["popup_hover"] if k == self.selected_key else self.theme["popup_bg"]
+                    ),
+                )
+                lbl.bind("<Button-1>", lambda e, k=key: self._choose(k))
+
+        self.list_frame.update_idletasks()
+        self.popup.update_idletasks()
+
+        # Расчёт ширины и высоты после layout
+        anchor_w = max(self.anchor.winfo_width(), 280)
+        sb_w = self.scrollbar.winfo_reqwidth() if len(items) > max_visible else 0
+        content_w = max(anchor_w - 2, self.list_frame.winfo_reqwidth() + sb_w)
+        self.canvas.configure(width=content_w - sb_w)
+        self.canvas.itemconfigure(self._win_id, width=content_w - sb_w)
+        self.list_frame.update_idletasks()
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+        total_w = content_w + 2
+        total_h = self.list_frame.winfo_reqheight() + 2
+        if len(items) > max_visible:
+            total_h = list_h + 2
+
+        ax = self.anchor.winfo_rootx()
+        ay = self.anchor.winfo_rooty()
+        ah = self.anchor.winfo_height()
+        sh = self.popup.winfo_screenheight()
+        sw = self.popup.winfo_screenwidth()
+
+        # Открываем вниз, либо вверх если у нижнего края экрана мало места
+        if ay + ah + total_h <= sh - 24:
+            py = ay + ah
+        elif ay - total_h >= 8:
+            py = ay - total_h
+        else:
+            py = max(8, sh - total_h - 24)
+
+        px = max(8, min(ax, sw - total_w - 8))
+
+        self.popup.geometry(f"{total_w}x{total_h}+{px}+{py}")
+        self.popup.deiconify()
+        self.popup.lift()
+        self.popup.focus_set()
+
+        # Привязки закрытия
+        self.popup.bind("<Escape>", self._on_escape)
+        self.popup.bind("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self._click_bind_id = self.parent.bind("<Button-1>", self._on_parent_click, add="+")
+        self._conf_bind_id = self.parent.bind("<Configure>", self._on_parent_move, add="+")
+
+    def _on_mousewheel(self, event: tk.Event) -> str:
+        delta = -1 if event.delta > 0 else 1
+        self.canvas.yview_scroll(delta, "units")
+        return "break"
+
+    def _on_escape(self, event: Optional[tk.Event] = None) -> str:
+        self.close()
+        return "break"
+
+    def _on_parent_click(self, event: tk.Event) -> None:
+        if self._closed:
+            return
+        widget = event.widget
+        if widget is self.anchor or str(widget).startswith(str(self.anchor)):
+            return
+        if str(widget).startswith(str(self.popup)):
+            return
+        self.close()
+
+    def _on_parent_move(self, event: tk.Event) -> None:
+        if not self._closed and event.widget is self.parent:
+            self.close()
+
+    def _choose(self, key: str) -> None:
+        if self._closed:
+            return
+        self.close()
+        self.on_select(key)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if hasattr(self, "_click_bind_id") and self._click_bind_id:
+                self.parent.unbind("<Button-1>", self._click_bind_id)
+            if hasattr(self, "_conf_bind_id") and self._conf_bind_id:
+                self.parent.unbind("<Configure>", self._conf_bind_id)
+        except Exception:
+            pass
+        try:
+            self.popup.destroy()
+        except Exception:
+            pass
+        self.on_close()
+
+
+class AssignDialog:
+    """
+    Модальный диалог «Назначение кнопки» (v09).
+    Поддерживает 14 служб Windows, ввод URL и выбор программы/файла через Обзор,
+    а также редактирование названия кнопки, аргументов запуска и флага UAC.
+    """
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        theme_key: str,
+        assigned_service_ids: Set[str],
+        initial_slot: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.parent = parent
+        self.theme = THEMES.get(theme_key, THEMES["windows"])
+        self.assigned_service_ids = assigned_service_ids
+        self.result: Optional[Dict[str, Any]] = None
+        self.dropdown: Optional[CustomDropdownPopup] = None
+
+        self.selected_key: str = ""
+        self._label_manually_edited: bool = False
+        self._updating_fields: bool = False
+
+        self.win = tk.Toplevel(parent)
+        self.win.withdraw()
+        self.win.title("Назначение кнопки")
+        self.win.resizable(False, False)
+        self.win.transient(parent)
+        self.win.configure(bg=self.theme["bg"], padx=14, pady=12)
+
+        self._build_ui()
+        self._init_from_slot(initial_slot)
+
+        self.win.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.win.bind("<Escape>", self._on_escape, add="+")
+        self.win.bind("<Return>", self._on_return)
+
+        center_on_parent(self.win, parent)
+        self.win.deiconify()
+        self.win.grab_set()
+        self.win.focus_set()
+        self.parent.wait_window(self.win)
+
+    def _build_ui(self) -> None:
+        t = self.theme
+
+        # 1. Выбор типа / службы
+        tk.Label(
+            self.win,
+            text="Действие или системная служба:",
+            font=FONT_UI_BOLD,
+            fg=t["fg"],
+            bg=t["bg"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        self.selector_frame = tk.Frame(
+            self.win,
+            bg=t["border"],
+            padx=1,
+            pady=1,
+        )
+        self.selector_frame.pack(fill="x", pady=(0, 10))
+
+        self.selector_inner = tk.Frame(
+            self.selector_frame,
+            bg=t["entry_bg"],
+            cursor="hand2",
+        )
+        self.selector_inner.pack(fill="x")
+
+        self.selector_var = tk.StringVar(value="Выберите службу, URL или файл...")
+        self.selector_lbl = tk.Label(
+            self.selector_inner,
+            textvariable=self.selector_var,
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["entry_bg"],
+            anchor="w",
+            padx=8,
+            pady=5,
+            width=42,
+            cursor="hand2",
+        )
+        self.selector_lbl.pack(side="left", fill="x", expand=True)
+
+        self.arrow_lbl = tk.Label(
+            self.selector_inner,
+            text="▾",
+            font=FONT_UI_BOLD,
+            fg=t["fg"],
+            bg=t["entry_bg"],
+            padx=8,
+            pady=5,
+            cursor="hand2",
+        )
+        self.arrow_lbl.pack(side="right")
+
+        for w in (self.selector_inner, self.selector_lbl, self.arrow_lbl):
+            w.bind("<Button-1>", self._toggle_dropdown)
+
+        # 2. Объект / Путь / URL
+        self.target_caption_var = tk.StringVar(value="Объект / Команда:")
+        tk.Label(
+            self.win,
+            textvariable=self.target_caption_var,
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["bg"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 3))
+
+        target_row = tk.Frame(self.win, bg=t["bg"])
+        target_row.pack(fill="x", pady=(0, 8))
+
+        self.target_var = tk.StringVar()
+        self.target_var.trace_add("write", self._on_target_changed)
+
+        self.target_entry = tk.Entry(
+            target_row,
+            textvariable=self.target_var,
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["entry_bg"],
+            disabledforeground=t["fg_muted"],
+            disabledbackground=t["entry_disabled_bg"],
+            insertbackground=t["fg"],
+            relief="solid",
+            bd=1,
+        )
+        self.target_entry.pack(side="left", fill="x", expand=True, ipady=3)
+
+        self.browse_btn = tk.Button(
+            target_row,
+            text="Обзор...",
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["btn_bg"],
+            activebackground=t["btn_active"],
+            activeforeground=t["fg"],
+            relief="solid",
+            bd=1,
+            padx=10,
+            command=self._on_browse_file,
+        )
+        self.browse_btn.pack(side="right", padx=(6, 0), ipady=1)
+
+        # 3. Название кнопки
+        tk.Label(
+            self.win,
+            text="Название кнопки:",
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["bg"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 3))
+
+        self.label_var = tk.StringVar()
+        self.label_var.trace_add("write", self._on_label_changed)
+
+        self.label_entry = tk.Entry(
+            self.win,
+            textvariable=self.label_var,
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["entry_bg"],
+            insertbackground=t["fg"],
+            relief="solid",
+            bd=1,
+        )
+        self.label_entry.pack(fill="x", pady=(0, 8), ipady=3)
+
+        # 4. Аргументы запуска
+        tk.Label(
+            self.win,
+            text="Аргументы запуска (необязательно):",
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["bg"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 3))
+
+        self.args_var = tk.StringVar()
+        self.args_entry = tk.Entry(
+            self.win,
+            textvariable=self.args_var,
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["entry_bg"],
+            disabledforeground=t["fg_muted"],
+            disabledbackground=t["entry_disabled_bg"],
+            insertbackground=t["fg"],
+            relief="solid",
+            bd=1,
+        )
+        self.args_entry.pack(fill="x", pady=(0, 8), ipady=3)
+
+        # 5. Запуск от имени администратора
+        self.admin_var = tk.BooleanVar(value=False)
+        self.admin_chk = tk.Checkbutton(
+            self.win,
+            text="Запуск от имени администратора",
+            variable=self.admin_var,
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["bg"],
+            activebackground=t["bg"],
+            activeforeground=t["fg"],
+            selectcolor=t["entry_bg"],
+            disabledforeground=t["fg_disabled"],
+            anchor="w",
+        )
+        self.admin_chk.pack(fill="x", pady=(0, 6))
+
+        # Сообщение об ошибке валидации
+        self.error_var = tk.StringVar(value="")
+        self.error_lbl = tk.Label(
+            self.win,
+            textvariable=self.error_var,
+            font=FONT_UI,
+            fg="#C62828",
+            bg=t["bg"],
+            anchor="w",
+        )
+        self.error_lbl.pack(fill="x", pady=(0, 8))
+
+        # 6. Кнопки («Отмена» строго самая правая)
+        btn_bar = tk.Frame(self.win, bg=t["bg"])
+        btn_bar.pack(fill="x", pady=(2, 0))
+
+        self.cancel_btn = tk.Button(
+            btn_bar,
+            text="Отмена",
+            font=FONT_UI,
+            fg=t["fg"],
+            bg=t["btn_bg"],
+            activebackground=t["btn_active"],
+            activeforeground=t["fg"],
+            relief="solid",
+            bd=1,
+            width=11,
+            command=self._on_cancel,
+        )
+        self.cancel_btn.pack(side="right")
+
+        self.ok_btn = tk.Button(
+            btn_bar,
+            text="Сохранить",
+            font=FONT_UI_BOLD,
+            fg=t["accent_fg"],
+            bg=t["accent"],
+            activebackground=t["accent"],
+            activeforeground=t["accent_fg"],
+            relief="solid",
+            bd=1,
+            width=11,
+            command=self._on_save,
+        )
+        self.ok_btn.pack(side="right", padx=(0, 8))
+
+    def _build_dropdown_items(self) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+
+        # Сначала показываем свободные службы.
+        free_services = [
+            svc for svc in SERVICES
+            if svc["id"] not in self.assigned_service_ids
+        ]
+        used_services = [
+            svc for svc in SERVICES
+            if svc["id"] in self.assigned_service_ids
+        ]
+
+        for svc in free_services:
+            items.append(
+                {
+                    "key": svc["id"],
+                    "text": svc["name"],
+                    "disabled": False,
+                    "sep_before": False,
+                }
+            )
+
+        # Пользовательские варианты располагаются сразу после свободных служб.
+        items.append(
+            {
+                "key": CHOICE_URL,
+                "text": "URL (веб-ссылка)...",
+                "disabled": False,
+                "sep_before": True,
+            }
+        )
+        items.append(
+            {
+                "key": CHOICE_FILE,
+                "text": "Обзор (программа или файл)...",
+                "disabled": False,
+                "sep_before": False,
+            }
+        )
+
+        # Уже назначенные службы остаются видимыми, но недоступными для выбора.
+        # Отделяем их от пользовательских вариантов второй линией.
+        for index, svc in enumerate(used_services):
+            items.append(
+                {
+                    "key": svc["id"],
+                    "text": svc["name"] + " (уже назначено)",
+                    "disabled": True,
+                    "sep_before": index == 0,
+                }
+            )
+        return items
+
+    def _init_from_slot(self, slot: Optional[Dict[str, Any]]) -> None:
+        if slot and isinstance(slot, dict):
+            kind = slot.get("kind", "")
+            if kind == KIND_SERVICE and slot.get("service_id") in SERVICES_BY_ID:
+                sid = slot["service_id"]
+                self._apply_choice(sid, preserve_existing=True)
+                self._updating_fields = True
+                self.label_var.set(slot.get("label", SERVICES_BY_ID[sid]["name"]))
+                self.args_var.set(slot.get("args", ""))
+                self.admin_var.set(bool(slot.get("admin", False)))
+                self._updating_fields = False
+                self._label_manually_edited = True
+                return
+            if kind == KIND_URL:
+                self._apply_choice(CHOICE_URL, preserve_existing=True)
+                self._updating_fields = True
+                self.target_var.set(slot.get("target", ""))
+                self.label_var.set(slot.get("label", ""))
+                self._updating_fields = False
+                self._label_manually_edited = True
+                return
+            if kind == KIND_FILE:
+                self._apply_choice(CHOICE_FILE, preserve_existing=True)
+                self._updating_fields = True
+                self.target_var.set(slot.get("target", ""))
+                self.label_var.set(slot.get("label", ""))
+                self.args_var.set(slot.get("args", ""))
+                self.admin_var.set(bool(slot.get("admin", False)))
+                self._updating_fields = False
+                self._label_manually_edited = True
+                return
+
+        # По умолчанию выбираем первую свободную службу Windows
+        first_free = next(
+            (s["id"] for s in SERVICES if s["id"] not in self.assigned_service_ids),
+            CHOICE_URL,
+        )
+        self._apply_choice(first_free, preserve_existing=False)
+
+    def _toggle_dropdown(self, event: Optional[tk.Event] = None) -> str:
+        if self.dropdown is not None:
+            self.dropdown.close()
+            return "break"
+
+        items = self._build_dropdown_items()
+        self.dropdown = CustomDropdownPopup(
+            parent_dialog=self.win,
+            anchor_widget=self.selector_frame,
+            items=items,
+            selected_key=self.selected_key,
+            theme=self.theme,
+            on_select=self._on_dropdown_selected,
+            on_close=self._on_dropdown_closed,
+        )
+        return "break"
+
+    def _on_dropdown_closed(self) -> None:
+        self.dropdown = None
+        try:
+            self.win.focus_set()
+        except Exception:
+            pass
+
+    def _on_dropdown_selected(self, key: str) -> None:
+        self.error_var.set("")
+        if key == CHOICE_FILE:
+            self._apply_choice(CHOICE_FILE, preserve_existing=False)
+            self._on_browse_file()
+        else:
+            self._apply_choice(key, preserve_existing=False)
+
+    def _apply_choice(self, key: str, preserve_existing: bool = False) -> None:
+        self.selected_key = key
+        self._updating_fields = True
+
+        if key == CHOICE_URL:
+            self.selector_var.set("URL (веб-ссылка)")
+            self.target_caption_var.set("Адрес веб-сайта (URL):")
+            self.target_entry.configure(state="normal")
+            self.browse_btn.configure(state="disabled")
+            self.args_entry.configure(state="disabled")
+            self.admin_chk.configure(state="disabled")
+            if not preserve_existing:
+                self.target_var.set("https://")
+                self.label_var.set("")
+                self.args_var.set("")
+                self.admin_var.set(False)
+                self._label_manually_edited = False
+            self._updating_fields = False
+            self.target_entry.focus_set()
+            self.target_entry.icursor("end")
+            return
+
+        if key == CHOICE_FILE:
+            self.selector_var.set("Обзор (программа или файл)")
+            self.target_caption_var.set("Путь к программе или файлу:")
+            self.target_entry.configure(state="normal")
+            self.browse_btn.configure(state="normal")
+            self.args_entry.configure(state="normal")
+            self.admin_chk.configure(state="normal")
+            if not preserve_existing:
+                self.target_var.set("")
+                self.label_var.set("")
+                self.args_var.set("")
+                self.admin_var.set(False)
+                self._label_manually_edited = False
+            self._updating_fields = False
+            return
+
+        svc = SERVICES_BY_ID.get(key)
+        if svc:
+            self.selector_var.set(svc["name"])
+            self.target_caption_var.set("Системная команда Windows:")
+            self.target_entry.configure(state="normal")
+            self.target_var.set(svc["cmd"])
+            self.target_entry.configure(state="disabled")
+            self.browse_btn.configure(state="disabled")
+            self.args_entry.configure(state="normal")
+            self.admin_chk.configure(state="normal")
+            if not preserve_existing:
+                self.label_var.set(svc["name"])
+                self.args_var.set(svc["args"])
+                self.admin_var.set(bool(svc["admin"]))
+                self._label_manually_edited = False
+
+        self._updating_fields = False
+
+    def _on_browse_file(self) -> None:
+        chosen = filedialog.askopenfilename(
+            parent=self.win,
+            title="Выберите программу или файл",
+            filetypes=[
+                ("Программы и скрипты", "*.exe;*.bat;*.cmd;*.msc;*.lnk;*.ps1"),
+                ("Все файлы", "*.*"),
+            ],
+        )
+        if chosen:
+            norm_path = os.path.normpath(chosen)
+            self._updating_fields = True
+            self.target_var.set(norm_path)
+            if not self._label_manually_edited or not self.label_var.get().strip():
+                self.label_var.set(derive_file_label(norm_path))
+                self._label_manually_edited = False
+            self._updating_fields = False
+            self.error_var.set("")
+
+    def _on_target_changed(self, *_: Any) -> None:
+        if self._updating_fields or self._label_manually_edited:
+            return
+        raw = self.target_var.get().strip()
+        self._updating_fields = True
+        if self.selected_key == CHOICE_URL:
+            cleaned = raw.replace("https://", "").replace("http://", "").strip()
+            self.label_var.set(derive_url_label(raw) if cleaned else "")
+        elif self.selected_key == CHOICE_FILE:
+            self.label_var.set(derive_file_label(raw) if raw else "")
+        self._updating_fields = False
+
+    def _on_label_changed(self, *_: Any) -> None:
+        if self._updating_fields:
+            return
+        self._label_manually_edited = bool(self.label_var.get().strip())
+
+    def _on_escape(self, event: Optional[tk.Event] = None) -> str:
+        # Послойная обработка Esc: сначала закрываем открытый список, затем сам диалог
+        if self.dropdown is not None:
+            self.dropdown.close()
+            return "break"
+        self._on_cancel()
+        return "break"
+
+    def _on_return(self, event: Optional[tk.Event] = None) -> str:
+        if self.dropdown is not None:
+            return "break"
+        self._on_save()
+        return "break"
+
+    def _on_save(self) -> None:
+        label_text = self.label_var.get().strip()
+
+        if self.selected_key == CHOICE_URL:
+            raw_url = self.target_var.get().strip()
+            if not raw_url or raw_url in ("http://", "https://"):
+                self.error_var.set("Укажите адрес веб-сайта (URL).")
+                self.target_entry.focus_set()
+                return
+            url = normalize_url(raw_url)
+            self.result = make_url_slot(url, label=label_text or None)
+            self._close_dialog()
+            return
+
+        if self.selected_key == CHOICE_FILE:
+            filepath = self.target_var.get().strip().strip('"')
+            if not filepath:
+                self.error_var.set("Выберите программу или файл через «Обзор...».")
+                self.target_entry.focus_set()
+                return
+            self.result = make_file_slot(
+                filepath=filepath,
+                label=label_text or None,
+                args=self.args_var.get().strip(),
+                admin=bool(self.admin_var.get()),
+            )
+            self._close_dialog()
+            return
+
+        if self.selected_key in SERVICES_BY_ID:
+            if self.selected_key in self.assigned_service_ids:
+                self.error_var.set("Эта служба уже назначена на другую кнопку.")
+                return
+            self.result = make_service_slot(
+                service_id=self.selected_key,
+                label=label_text or None,
+                args=self.args_var.get().strip(),
+                admin=bool(self.admin_var.get()),
+            )
+            self._close_dialog()
+            return
+
+        self.error_var.set("Выберите действие из списка.")
+
+    def _on_cancel(self) -> None:
+        self.result = None
+        self._close_dialog()
+
+    def _close_dialog(self) -> None:
+        if self.dropdown is not None:
+            self.dropdown.close()
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+def ask_confirm_dialog(
+    parent: tk.Misc,
+    title: str,
+    message: str,
+    confirm_text: str,
+    theme_key: str,
+) -> bool:
+    """
+    Универсальный модальный диалог подтверждения («Сброс назначения», «Уменьшение сетки»).
+    Кнопка «Отмена» всегда располагается самой правой, Esc эквивалентен «Отмена».
+    """
+    theme = THEMES.get(theme_key, THEMES["windows"])
+    answer = {"ok": False}
+
+    win = tk.Toplevel(parent)
+    win.withdraw()
+    win.title(title)
+    win.resizable(False, False)
+    win.transient(parent)
+    win.configure(bg=theme["bg"], padx=16, pady=14)
+
+    tk.Label(
+        win,
+        text=message,
+        font=FONT_UI,
+        fg=theme["fg"],
+        bg=theme["bg"],
+        justify="left",
+        wraplength=340,
+        anchor="w",
+    ).pack(fill="x", pady=(0, 14))
+
+    btn_bar = tk.Frame(win, bg=theme["bg"])
+    btn_bar.pack(fill="x")
+
+    def on_cancel(event: Optional[tk.Event] = None) -> str:
+        answer["ok"] = False
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+        return "break"
+
+    def on_confirm(event: Optional[tk.Event] = None) -> str:
+        answer["ok"] = True
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+        return "break"
+
+    cancel_btn = tk.Button(
+        btn_bar,
+        text="Отмена",
+        font=FONT_UI,
+        fg=theme["fg"],
+        bg=theme["btn_bg"],
+        activebackground=theme["btn_active"],
+        activeforeground=theme["fg"],
+        relief="solid",
+        bd=1,
+        width=11,
+        command=on_cancel,
+    )
+    cancel_btn.pack(side="right")
+
+    confirm_btn = tk.Button(
+        btn_bar,
+        text=confirm_text,
+        font=FONT_UI_BOLD,
+        fg=theme["accent_fg"],
+        bg=theme["accent"],
+        activebackground=theme["accent"],
+        activeforeground=theme["accent_fg"],
+        relief="solid",
+        bd=1,
+        width=11,
+        command=on_confirm,
+    )
+    confirm_btn.pack(side="right", padx=(0, 8))
+
+    win.protocol("WM_DELETE_WINDOW", on_cancel)
+    win.bind("<Escape>", on_cancel)
+    win.bind("<Return>", on_confirm)
+
+    center_on_parent(win, parent)
+    win.deiconify()
+    win.grab_set()
+    win.focus_set()
+    parent.wait_window(win)
+    return answer["ok"]

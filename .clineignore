@@ -1,0 +1,6 @@
+config.json
+Old_versions/
+Prompt.txt
+SuperVisor_Prompt*.txt
+*.jpg
+*.png
