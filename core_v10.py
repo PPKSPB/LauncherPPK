@@ -11,14 +11,56 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import tkinter as tk
 import webbrowser
-from typing import Any, Dict, List, Optional, Tuple
+import winreg
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-APP_TITLE = "LauncherPPK"
-APP_VERSION = "v09"
+# Единые константы метаданных приложения
+APP_NAME = "LauncherPPK"
+APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
+APP_VERSION = "10.0"
+APP_RELEASE_DATE = "16.12.2026"
+APP_AUTHOR = "Peter Porai-Koshits"
+APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
+APP_LICENSE = "Условия лицензии уточняются"
 CONFIG_FILENAME = "config.json"
+
+# Относительный путь к внешней иконке приложения
+APP_ICON_REL_PATH = os.path.join("assets", "launcher.ico")
+
+
+def get_app_icon_path() -> Optional[str]:
+    """
+    Возвращает полный путь к внешней иконке assets/launcher.ico.
+
+    Проверяет существование файла, ненулевой размер и корректный заголовок ICO.
+    При любом несоответствии возвращает None — приложение продолжит работу
+    со стандартной иконкой Tkinter. С учётом sys.frozen / sys._MEIPASS
+    на случай будущей сборки в EXE.
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        base_dir = meipass
+    elif getattr(sys, "frozen", False):
+        base_dir = os.path.dirname(sys.executable)
+    else:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+    icon_path = os.path.join(base_dir, APP_ICON_REL_PATH)
+    if not os.path.isfile(icon_path):
+        return None
+    if os.path.getsize(icon_path) <= 0:
+        return None
+    try:
+        with open(icon_path, "rb") as f:
+            header = f.read(4)
+    except OSError:
+        return None
+    if header != b"\x00\x00\x01\x00":
+        return None
+    return str(icon_path)
 
 MIN_GRID = 2
 MAX_GRID = 5
@@ -424,6 +466,13 @@ def _migrate_single_slot(raw: Any) -> Dict[str, Any]:
     return make_empty_slot()
 
 
+def _safe_optional_int(value: Any) -> Optional[int]:
+    """Возвращает значение как int либо None; bool и некорректные типы не принимаются."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def default_config() -> Dict[str, Any]:
     """Возвращает конфигурацию по умолчанию (сетка 2x2, стандартная тема)."""
     total = DEFAULT_ROWS * DEFAULT_COLS
@@ -433,6 +482,12 @@ def default_config() -> Dict[str, Any]:
         "cols": DEFAULT_COLS,
         "theme": "windows",
         "slots": [make_empty_slot() for _ in range(total)],
+        "minimize_to_tray": False,
+        "remember_window_pos": False,
+        "window_x": None,
+        "window_y": None,
+        "start_with_windows": False,
+        "start_minimized": False,
     }
 
 
@@ -457,6 +512,24 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
         save_config(cfg, cfg_path)
         return cfg
 
+    cfg = _normalize_config_data(data)
+
+    if data.get("version") != APP_VERSION:
+        save_config(cfg, cfg_path)
+
+    return cfg
+
+
+def _normalize_config_data(data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Приводит словарь конфигурации к единой схеме v10 (без записи на диск).
+
+    Содержит общую логику нормализации и обратной совместимости, которую
+    используют load_config() и import_config_from_file(): размер сетки,
+    тема, булевы флаги, позиция окна, автозапуск (с сбросом
+    start_minimized в False при start_with_windows == False) и слоты
+    с миграцией форматов v02–v08.
+    """
     rows = data.get("rows", DEFAULT_ROWS)
     cols = data.get("cols", DEFAULT_COLS)
     if not isinstance(rows, int) or not (MIN_GRID <= rows <= MAX_GRID):
@@ -467,6 +540,14 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     theme = data.get("theme", "windows")
     if theme not in THEMES:
         theme = "windows"
+
+    minimize_to_tray = bool(data.get("minimize_to_tray", False))
+    remember_window_pos = bool(data.get("remember_window_pos", False))
+    window_x = _safe_optional_int(data.get("window_x"))
+    window_y = _safe_optional_int(data.get("window_y"))
+    start_with_windows = bool(data.get("start_with_windows", False))
+    # Свёрнутый запуск возможен только вместе с автозапуском Windows
+    start_minimized = bool(data.get("start_minimized", False)) and start_with_windows
 
     raw_slots = data.get("slots", [])
     if not isinstance(raw_slots, list):
@@ -489,18 +570,19 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
         else:
             migrated_slots.append(make_empty_slot())
 
-    cfg = {
+    return {
         "version": APP_VERSION,
         "rows": rows,
         "cols": cols,
         "theme": theme,
         "slots": migrated_slots,
+        "minimize_to_tray": minimize_to_tray,
+        "remember_window_pos": remember_window_pos,
+        "window_x": window_x,
+        "window_y": window_y,
+        "start_with_windows": start_with_windows,
+        "start_minimized": start_minimized,
     }
-
-    if data.get("version") != APP_VERSION:
-        save_config(cfg, cfg_path)
-
-    return cfg
 
 
 def save_config(cfg: Dict[str, Any], path: Optional[str] = None) -> None:
@@ -513,6 +595,13 @@ def save_config(cfg: Dict[str, Any], path: Optional[str] = None) -> None:
         "cols": int(cfg.get("cols", DEFAULT_COLS)),
         "theme": cfg.get("theme", "windows") if cfg.get("theme") in THEMES else "windows",
         "slots": cfg.get("slots", []),
+        "minimize_to_tray": bool(cfg.get("minimize_to_tray", False)),
+        "remember_window_pos": bool(cfg.get("remember_window_pos", False)),
+        "window_x": _safe_optional_int(cfg.get("window_x")),
+        "window_y": _safe_optional_int(cfg.get("window_y")),
+        "start_with_windows": bool(cfg.get("start_with_windows", False)),
+        "start_minimized": bool(cfg.get("start_minimized", False))
+        and bool(cfg.get("start_with_windows", False)),
     }
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -524,6 +613,81 @@ def save_config(cfg: Dict[str, Any], path: Optional[str] = None) -> None:
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+# ==================== Экспорт / импорт конфигурации ====================
+
+def export_config_to_file(target_path: str, cfg: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    Экспортирует текущую конфигурацию в указанный JSON-файл (резервную копию).
+
+    Файл сохраняется в UTF-8 с читаемым форматированием (indent=2).
+    Возвращает (True, "") при успехе или (False, текст_ошибки) при исключении.
+    """
+    try:
+        with open(target_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return True, ""
+    except OSError as exc:
+        return False, f"Не удалось сохранить файл:\n{exc}"
+    except Exception as exc:
+        return False, f"Ошибка экспорта настроек:\n{exc}"
+
+
+def import_config_from_file(source_path: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Загружает конфигурацию из JSON-файла, созданного «Экспортом настроек...».
+
+    Проверяет корректность JSON и обязательных структур (сетка rows/cols
+    в диапазоне 2..5, список или словарь слотов slots / buttons), затем
+    прогоняет данные через _normalize_config_data() — ту же нормализацию
+    и обратную совместимость, что и load_config().
+
+    Возвращает (нормализованный_cfg, "") при успехе или
+    (None, понятное_сообщение_об_ошибке) при невалидных данных.
+    """
+    if not os.path.isfile(source_path):
+        return None, "Файл не найден."
+
+    try:
+        with open(source_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError:
+        return None, "Файл повреждён: некорректный формат JSON."
+    except UnicodeDecodeError:
+        return None, "Файл повреждён: неверная кодировка (ожидался UTF-8)."
+    except OSError as exc:
+        return None, f"Не удалось прочитать файл:\n{exc}"
+
+    if not isinstance(data, dict):
+        return None, "Файл не является резервной копией настроек LauncherPPK (ожидался JSON-объект)."
+
+    # Проверка размера сетки
+    rows = data.get("rows")
+    cols = data.get("cols")
+    if isinstance(rows, bool) or not isinstance(rows, int) or not (MIN_GRID <= rows <= MAX_GRID):
+        return None, "В файле отсутствует корректный размер сетки (rows: целое число от 2 до 5)."
+    if isinstance(cols, bool) or not isinstance(cols, int) or not (MIN_GRID <= cols <= MAX_GRID):
+        return None, "В файле отсутствует корректный размер сетки (cols: целое число от 2 до 5)."
+
+    # Список слотов: ключ «slots» либо устаревший ключ «buttons» (список или словарь)
+    raw_slots = data.get("slots", data.get("buttons"))
+    if raw_slots is None:
+        return None, "В файле отсутствуют назначения кнопок (slots / buttons)."
+    if isinstance(raw_slots, dict):
+        # Словарная форма («0», «1», ...): упорядочиваем ключи по числу
+        try:
+            ordered_keys = sorted(raw_slots.keys(), key=lambda k: int(k))
+        except (TypeError, ValueError):
+            return None, "Файл содержит повреждённые назначения кнопок (неверный формат ключей)."
+        raw_slots = [raw_slots[k] for k in ordered_keys]
+    if not isinstance(raw_slots, list):
+        return None, "Файл содержит повреждённые назначения кнопок (ожидался список слотов)."
+
+    # Нормализация, идентичная load_config()
+    source = dict(data)
+    source["slots"] = raw_slots
+    return _normalize_config_data(source), ""
 
 
 def get_assigned_service_ids(slots: List[Dict[str, Any]], exclude_index: Optional[int] = None) -> set:
@@ -1238,3 +1402,516 @@ def get_slot_icon_key(slot: Dict[str, Any]) -> str:
         if svc:
             return svc.get("icon", "gear")
     return "file"
+
+
+# ==================== Автозапуск вместе с Windows ====================
+
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _get_main_script_path() -> str:
+    """Возвращает путь к main_v10.py, расположенному рядом с core_v10.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v10.py")
+
+
+def build_autostart_command(minimized: bool = False) -> str:
+    """
+    Формирует строку запуска для автозагрузки Windows.
+
+    Для EXE-сборки (sys.frozen) используется только путь к исполняемому файлу,
+    иначе — путь к python и main_v10.py. При minimized=True добавляется
+    аргумент « --minimized».
+    """
+    if getattr(sys, "frozen", False):
+        cmd = f'"{sys.executable}"'
+    else:
+        cmd = f'"{sys.executable}" "{os.path.abspath(_get_main_script_path())}"'
+    if minimized:
+        cmd += " --minimized"
+    return cmd
+
+
+def set_windows_autostart(enabled: bool, minimized: bool = False) -> Tuple[bool, str]:
+    """
+    Создаёт или удаляет запись LauncherPPK в HKCU\\...\\CurrentVersion\\Run
+    (без прав администратора).
+
+    Возвращает кортеж (успех, текст_ошибки_если_есть).
+    """
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE
+        )
+    except OSError:
+        try:
+            key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH)
+        except OSError as exc:
+            return False, f"Не удалось открыть ветку реестра: {exc}"
+    try:
+        if enabled:
+            winreg.SetValueEx(
+                key, APP_NAME, 0, winreg.REG_SZ, build_autostart_command(minimized)
+            )
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass  # записи нет — удалять нечего, это не ошибка
+        return True, ""
+    except OSError as exc:
+        return False, f"Ошибка записи в реестр: {exc}"
+    finally:
+        try:
+            key.Close()
+        except OSError:
+            pass
+
+
+def is_windows_autostart_enabled() -> bool:
+    """Проверяет наличие записи автозапуска в реестре."""
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ
+        )
+    except OSError:
+        return False
+    try:
+        value, _ = winreg.QueryValueEx(key, APP_NAME)
+        return isinstance(value, str) and value.strip() != ""
+    except OSError:
+        return False
+    finally:
+        try:
+            key.Close()
+        except OSError:
+            pass
+
+
+# ==================== Контроль видимости координат окна ====================
+
+# Метрики виртуального рабочего стола всех подключённых мониторов
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+# Минимальная видимая часть окна, чтобы не потерять его за пределами экрана
+MIN_VISIBLE_WIDTH = 60
+MIN_VISIBLE_HEIGHT = 40
+
+
+def validate_window_position(
+    x: Optional[int], y: Optional[int], win_w: int, win_h: int
+) -> Optional[Tuple[int, int]]:
+    """
+    Проверяет, что координаты окна (x, y) хотя бы частично попадают
+    в границы виртуального экрана (минимум MIN_VISIBLE_WIDTH x MIN_VISIBLE_HEIGHT px).
+
+    Возвращает (x, y) как Tuple[int, int] либо None, если координаты не заданы
+    или окно уехало за пределы (например, после отключения второго монитора) —
+    в этом случае вызывающий код должен открыть окно по центру основного экрана.
+    """
+    if x is None or y is None:
+        return None
+    user32 = ctypes.windll.user32
+    vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    visible_w = min(x + win_w, vx + vw) - max(x, vx)
+    visible_h = min(y + win_h, vy + vh) - max(y, vy)
+    if visible_w < MIN_VISIBLE_WIDTH or visible_h < MIN_VISIBLE_HEIGHT:
+        return None
+    return (int(x), int(y))
+
+
+# ==================== Системный трей Windows (чистый ctypes) ====================
+
+WM_NULL = 0x0000
+WM_CLOSE = 0x0010
+WM_COMMAND = 0x0111
+WM_DESTROY = 0x0002
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONUP = 0x0205
+
+# Пользовательское сообщение о событиях иконки в трее
+WM_TRAY_CALLBACK = 0x8001
+
+# Команды контекстного меню трея
+IDM_OPEN = 1001
+IDM_EXIT = 1002
+
+# Флаги Shell_NotifyIconW
+NIM_ADD = 0x00000000
+NIM_MODIFY = 0x00000001
+NIM_DELETE = 0x00000002
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+
+# Флаги пунктов меню
+MF_STRING = 0x00000000
+MF_SEPARATOR = 0x00000800
+
+# Стандартная системная иконка приложения
+IDI_APPLICATION = 32512
+
+# Идентификатор стрелки курсора
+IDC_ARROW = 32512
+
+TRAY_CLASS_NAME = "LauncherPPKTrayWindow"
+TRAY_TIP = APP_NAME
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    # LRESULT отсутствует в ctypes.wintypes отдельных сборок Python —
+    # определяем явно как знаковое 64-битное целое (x64 Windows)
+    _LRESULT = ctypes.c_ssize_t
+
+    # Прототип оконной процедуры (WNDPROC)
+    _WNDPROC_TYPE = ctypes.WINFUNCTYPE(
+        _LRESULT,
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    )
+
+    _user32 = ctypes.windll.user32
+    _shell32 = ctypes.windll.shell32
+    _kernel32 = ctypes.windll.kernel32
+
+    class NOTIFYICONDATAW(ctypes.Structure):
+        """Структура NOTIFYICONDATAW для Shell_NotifyIconW."""
+
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uTimeout", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+        ]
+
+    class WNDCLASSEXW(ctypes.Structure):
+        """Структура WNDCLASSEXW для RegisterClassExW."""
+
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", _WNDPROC_TYPE),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HCURSOR),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
+
+    # Явные прототипы user32 — защита от OverflowError / Access Violation на 64-битной Windows
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+    _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    _user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    _user32.RegisterClassExW.restype = wintypes.ATOM
+    _user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    _user32.CreateWindowExW.restype = wintypes.HWND
+    _user32.DefWindowProcW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    _user32.DefWindowProcW.restype = _LRESULT
+    _user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+    ]
+    _user32.GetMessageW.restype = ctypes.c_int
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.TranslateMessage.restype = wintypes.BOOL
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.DispatchMessageW.restype = _LRESULT
+    _user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    _user32.PostMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    _user32.PostMessageW.restype = wintypes.BOOL
+    _user32.DestroyWindow.argtypes = [wintypes.HWND]
+    _user32.DestroyWindow.restype = wintypes.BOOL
+    # Идентификаторы ресурсов передаются через MAKEINTRESOURCE — тип c_void_p
+    _user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadIconW.restype = wintypes.HICON
+    _user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    _user32.LoadImageW.restype = wintypes.HICON
+    _user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadCursorW.restype = wintypes.HCURSOR
+    _user32.CreatePopupMenu.restype = wintypes.HMENU
+    _user32.AppendMenuW.argtypes = [
+        wintypes.HMENU, wintypes.UINT, wintypes.WPARAM, wintypes.LPCWSTR
+    ]
+    _user32.AppendMenuW.restype = wintypes.BOOL
+    _user32.SetMenuDefaultItem.argtypes = [
+        wintypes.HMENU, wintypes.UINT, wintypes.UINT
+    ]
+    _user32.SetMenuDefaultItem.restype = wintypes.BOOL
+    _user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    _user32.DestroyMenu.restype = wintypes.BOOL
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, wintypes.HWND, wintypes.LPVOID,
+    ]
+    _user32.TrackPopupMenu.restype = wintypes.BOOL
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+
+    _shell32.Shell_NotifyIconW.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)
+    ]
+    _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+
+def _load_tray_icon() -> Optional[int]:
+    """Загружает иконку трея из assets/launcher.ico либо системную IDI_APPLICATION."""
+    icon_path = get_app_icon_path()
+    if icon_path:
+        try:
+            handle = _user32.LoadImageW(
+                None, icon_path, 1, 0, 0, 0x00000010 | 0x00004000
+            )  # LR_LOADFROMFILE | LR_DEFAULTSIZE
+            if handle:
+                return int(handle)
+        except Exception:
+            pass
+    try:
+        return int(_user32.LoadIconW(None, IDI_APPLICATION))
+    except Exception:
+        return None
+
+
+class SystemTrayIcon:
+    """
+    Иконка системного трея Windows на чистом ctypes.
+
+    Создаёт скрытое служебное Win32-окно в отдельном daemon-потоке с циклом
+    сообщений. Одинарный левый клик по иконке вызывает on_restore(), правый клик
+    показывает нативное контекстное меню («Открыть LauncherPPK» / «Выход»).
+
+    Колбэки вызываются из потока трея — вызывающий код должен обеспечивать
+    их потокобезопасность (например, перенаправлять в главный цикл Tkinter
+    через root.after).
+    """
+
+    def __init__(
+        self,
+        on_restore: Optional[Callable] = None,
+        on_exit: Optional[Callable] = None,
+    ) -> None:
+        self.on_restore = on_restore
+        self.on_exit = on_exit
+        self._thread: Optional[threading.Thread] = None
+        self._ready = threading.Event()
+        self._hwnd: Optional[int] = None
+        self._hicon: Optional[int] = None
+        self._class_ref = None  # удержание WNDCLASSEXW/WNDPROC от сборки мусора
+        self._running = False
+        self._icon_present = False
+
+    # ---------- Публичный API ----------
+
+    def show(self) -> None:
+        """Показывает иконку в трее; при необходимости запускает служебный поток."""
+        if self._running and self._hwnd:
+            self._sync_icon()
+            return
+        self._thread = threading.Thread(
+            target=self._message_loop, name="LauncherPPK-Tray", daemon=True
+        )
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+
+    def hide(self) -> None:
+        """Удаляет иконку из трея (служебное окно продолжает работать)."""
+        if self._icon_present:
+            try:
+                self._notify(NIM_DELETE)
+            except Exception:
+                pass
+            self._icon_present = False
+
+    def destroy(self, timeout: float = 2.0) -> None:
+        """Удаляет иконку и корректно завершает цикл сообщений без зависаний."""
+        self.hide()
+        thread = self._thread
+        if thread and thread.is_alive() and self._hwnd:
+            try:
+                _user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+            thread.join(timeout)
+        self._thread = None
+        self._hwnd = None
+        self._running = False
+        self._icon_present = False
+
+    # ---------- Внутренняя реализация ----------
+
+    def _sync_icon(self) -> None:
+        """Добавляет иконку (NIM_ADD) или обновляет её (NIM_MODIFY)."""
+        if not self._hwnd:
+            return
+        cmd = NIM_MODIFY if self._icon_present else NIM_ADD
+        if self._notify(cmd):
+            self._icon_present = True
+
+    def _notify(self, cmd: int) -> bool:
+        """Вызывает Shell_NotifyIconW с заданной командой."""
+        if not self._hwnd:
+            return False
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        if cmd == NIM_DELETE:
+            nid.uFlags = 0
+        else:
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            nid.uCallbackMessage = WM_TRAY_CALLBACK
+            nid.hIcon = self._hicon or 0
+            nid.szTip = TRAY_TIP
+        return bool(_shell32.Shell_NotifyIconW(cmd, ctypes.byref(nid)))
+
+    def _make_wndproc(self):
+        """Создаёт WNDPROC служебного окна с обработкой кликов и меню."""
+        on_restore = self.on_restore
+        on_exit = self.on_exit
+
+        def wnd_proc(hwnd, msg, wparam, lparam):
+            try:
+                if msg == WM_TRAY_CALLBACK:
+                    event = int(lparam) & 0xFFFF
+                    if event == WM_LBUTTONUP:
+                        SystemTrayIcon._invoke(on_restore)
+                    elif event == WM_RBUTTONUP:
+                        self._show_context_menu(int(hwnd))
+                    return 0
+                if msg == WM_COMMAND:
+                    command = int(wparam) & 0xFFFF
+                    if command == IDM_OPEN:
+                        SystemTrayIcon._invoke(on_restore)
+                        return 0
+                    if command == IDM_EXIT:
+                        SystemTrayIcon._invoke(on_exit)
+                        return 0
+                if msg == WM_CLOSE:
+                    _user32.DestroyWindow(int(hwnd))
+                    return 0
+            except Exception:
+                return 0
+            return _user32.DefWindowProcW(int(hwnd), msg, wparam, lparam)
+
+        return _WNDPROC_TYPE(wnd_proc)
+
+    def _show_context_menu(self, hwnd: int) -> None:
+        """Показывает нативное контекстное меню трея у курсора."""
+        menu = _user32.CreatePopupMenu()
+        if not menu:
+            return
+        try:
+            _user32.AppendMenuW(
+                menu, MF_STRING, IDM_OPEN, "Открыть LauncherPPK"
+            )
+            _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            _user32.AppendMenuW(menu, MF_STRING, IDM_EXIT, "Выход")
+            # Выделяем пункт по умолчанию (жирный шрифт) штатным API,
+            # т.к. MF_DEFAULT в AppendMenuW делает пункт неактивным
+            _user32.SetMenuDefaultItem(menu, IDM_OPEN, False)
+            _user32.SetForegroundWindow(hwnd)
+            point = wintypes.POINT()
+            _user32.GetCursorPos(ctypes.byref(point))
+            _user32.TrackPopupMenu(menu, 0, point.x, point.y, 0, hwnd, None)
+            # Сбрасываем модальное состояние меню после выбора пункта
+            _user32.PostMessageW(hwnd, WM_NULL, 0, 0)
+        except Exception:
+            pass
+        finally:
+            try:
+                _user32.DestroyMenu(menu)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _invoke(callback: Optional[Callable]) -> None:
+        """Безопасный вызов колбэка: любые исключения гасятся."""
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            pass
+
+    def _message_loop(self) -> None:
+        """Служебный поток: окно, иконка в трее и цикл сообщений."""
+        hinstance = _kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.style = 0
+        wc.lpfnWndProc = self._make_wndproc()
+        wc.cbClsExtra = 0
+        wc.cbWndExtra = 0
+        wc.hInstance = hinstance
+        wc.hIcon = None
+        wc.hCursor = _user32.LoadCursorW(None, IDC_ARROW)
+        wc.hbrBackground = None
+        wc.lpszMenuName = None
+        wc.lpszClassName = TRAY_CLASS_NAME
+        wc.hIconSm = None
+        self._class_ref = wc  # удержание класса и колбэка от сборки мусора
+        atom = _user32.RegisterClassExW(ctypes.byref(wc))
+        if not atom:
+            self._ready.set()
+            return
+        hwnd = _user32.CreateWindowExW(
+            0, TRAY_CLASS_NAME, TRAY_CLASS_NAME, 0,
+            0, 0, 0, 0, None, None, hinstance, None,
+        )
+        if not hwnd:
+            self._ready.set()
+            return
+        self._hwnd = int(hwnd)
+        self._hicon = _load_tray_icon()
+        self._sync_icon()
+        self._running = True
+        self._ready.set()
+        msg = wintypes.MSG()
+        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+        # Корректное завершение: удаляем иконку и уничтожаем окно
+        try:
+            if self._icon_present:
+                self._notify(NIM_DELETE)
+            if self._hwnd:
+                _user32.DestroyWindow(self._hwnd)
+        except Exception:
+            pass
+        self._running = False
+        self._icon_present = False
+        self._hwnd = None

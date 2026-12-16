@@ -12,10 +12,17 @@ LauncherPPK v09 — модуль диалоговых окон (dialogs_v09.py).
 
 import os
 import tkinter as tk
+import webbrowser
 from tkinter import filedialog
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from core_v09 import (
+from core_v10 import (
+    APP_AUTHOR,
+    APP_LICENSE,
+    APP_NAME,
+    APP_RELEASE_DATE,
+    APP_SITE,
+    APP_VERSION,
     KIND_FILE,
     KIND_SERVICE,
     KIND_URL,
@@ -24,6 +31,7 @@ from core_v09 import (
     THEMES,
     derive_file_label,
     derive_url_label,
+    get_app_icon_path,
     make_file_slot,
     make_service_slot,
     make_url_slot,
@@ -36,6 +44,26 @@ CHOICE_FILE = "__file__"
 
 FONT_UI = ("Segoe UI", 9)
 FONT_UI_BOLD = ("Segoe UI", 9, "bold")
+
+
+def apply_window_icon(window: tk.Misc) -> None:
+    """
+    Применяет внешнюю иконку приложения (assets/launcher.ico) к окну.
+
+    Для главного окна Tk используется iconbitmap(default=...), для Toplevel —
+    iconbitmap(...). Если иконка недоступна или повреждена, ошибка молча
+    игнорируется и окно остаётся со стандартной иконкой Tkinter.
+    """
+    icon_path = get_app_icon_path()
+    if not icon_path:
+        return
+    try:
+        if isinstance(window, tk.Tk):
+            window.iconbitmap(default=icon_path)
+        else:
+            window.iconbitmap(icon_path)
+    except Exception:
+        pass
 
 
 def center_on_parent(win: tk.Toplevel, parent: tk.Misc) -> None:
@@ -285,6 +313,7 @@ class AssignDialog:
         self.win.resizable(False, False)
         self.win.transient(parent)
         self.win.configure(bg=self.theme["bg"], padx=14, pady=12)
+        apply_window_icon(self.win)
 
         self._build_ui()
         self._init_from_slot(initial_slot)
@@ -828,6 +857,7 @@ def ask_confirm_dialog(
     win.resizable(False, False)
     win.transient(parent)
     win.configure(bg=theme["bg"], padx=16, pady=14)
+    apply_window_icon(win)
 
     tk.Label(
         win,
@@ -901,3 +931,126 @@ def ask_confirm_dialog(
     win.focus_set()
     parent.wait_window(win)
     return answer["ok"]
+
+
+def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
+    """
+    Модальный диалог «О программе».
+
+    Кнопка «Закрыть» всегда располагается самой правой; Esc, Enter и крестик
+    закрывают окно. Ссылка на сайт кликабельна и открывается в браузере
+    по умолчанию через webbrowser.open.
+    """
+    theme = THEMES.get(theme_key, THEMES["windows"])
+
+    win = tk.Toplevel(parent)
+    win.withdraw()
+    win.title("О программе")
+    win.resizable(False, False)
+    win.transient(parent)
+    win.configure(bg=theme["bg"], padx=18, pady=14)
+    apply_window_icon(win)
+
+    # Заголовок и крупная строка с названием и версией
+    tk.Label(
+        win,
+        text=f"{APP_NAME} v{APP_VERSION}",
+        font=("Segoe UI", 13, "bold"),
+        fg=theme["fg"],
+        bg=theme["bg"],
+        anchor="w",
+    ).pack(fill="x", pady=(0, 4))
+
+    tk.Label(
+        win,
+        text=f"Дата выпуска: {APP_RELEASE_DATE}",
+        font=FONT_UI,
+        fg=theme["fg_muted"],
+        bg=theme["bg"],
+        anchor="w",
+    ).pack(fill="x", pady=(0, 10))
+
+    # Краткое описание приложения
+    tk.Label(
+        win,
+        text=(
+            "Настольный лаунчер для Windows 10 для быстрого запуска "
+            "системных утилит, программ, файлов и веб-ссылок."
+        ),
+        font=FONT_UI,
+        fg=theme["fg"],
+        bg=theme["bg"],
+        justify="left",
+        wraplength=380,
+        anchor="w",
+    ).pack(fill="x", pady=(0, 10))
+
+    tk.Label(
+        win,
+        text=f"Автор: {APP_AUTHOR}",
+        font=FONT_UI,
+        fg=theme["fg"],
+        bg=theme["bg"],
+        anchor="w",
+    ).pack(fill="x")
+
+    # Кликабельная ссылка на сайт / репозиторий
+    site_lbl = tk.Label(
+        win,
+        text=f"Сайт: {APP_SITE}",
+        font=FONT_UI,
+        fg=theme["accent"],
+        bg=theme["bg"],
+        cursor="hand2",
+        anchor="w",
+    )
+    site_lbl.pack(fill="x")
+    site_lbl.bind(
+        "<Button-1>",
+        lambda _event: webbrowser.open(APP_SITE) or "break",
+    )
+
+    tk.Label(
+        win,
+        text=f"Лицензия: {APP_LICENSE}",
+        font=FONT_UI,
+        fg=theme["fg"],
+        bg=theme["bg"],
+        anchor="w",
+    ).pack(fill="x", pady=(0, 12))
+
+    # Кнопки («Закрыть» строго самая правая)
+    btn_bar = tk.Frame(win, bg=theme["bg"])
+    btn_bar.pack(fill="x")
+
+    def on_close(event: Optional[tk.Event] = None) -> str:
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+        return "break"
+
+    tk.Button(
+        btn_bar,
+        text="Закрыть",
+        font=FONT_UI_BOLD,
+        fg=theme["accent_fg"],
+        bg=theme["accent"],
+        activebackground=theme["accent"],
+        activeforeground=theme["accent_fg"],
+        relief="solid",
+        bd=1,
+        width=11,
+        command=on_close,
+    ).pack(side="right")
+
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    win.bind("<Escape>", on_close)
+    win.bind("<Return>", on_close)
+
+    center_on_parent(win, parent)
+    win.deiconify()
+    win.grab_set()
+    win.focus_set()
+    parent.wait_window(win)

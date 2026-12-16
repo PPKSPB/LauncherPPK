@@ -7,11 +7,12 @@ LauncherPPK v09 — главный модуль приложения (main_v09.p
 запуск назначенных действий по ЛКМ и редактирование/сброс по ПКМ.
 """
 
+import sys
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 from typing import Any, Dict, List, Optional
 
-from core_v09 import (
+from core_v10 import (
     APP_TITLE,
     APP_VERSION,
     BUTTON_HEIGHT,
@@ -20,16 +21,21 @@ from core_v09 import (
     MAX_GRID,
     MIN_GRID,
     THEMES,
+    SystemTrayIcon,
     build_icon,
+    export_config_to_file,
     get_assigned_service_ids,
     get_slot_icon_key,
+    import_config_from_file,
     launch_slot,
     load_config,
     make_empty_slot,
     resize_slots,
     save_config,
+    set_windows_autostart,
+    validate_window_position,
 )
-from dialogs_v09 import AssignDialog, ask_confirm_dialog
+from dialogs_v10 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
@@ -161,18 +167,40 @@ class LauncherApp:
         self.root.withdraw()
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
         self.root.resizable(False, False)
+        apply_window_icon(self.root)
 
         self.config: Dict[str, Any] = load_config()
         self.icon_cache: Dict[str, tk.PhotoImage] = {}
         self.tiles: List[GridTile] = []
 
+        # Иконка системного трея. Коллбэки вызываются из фонового Win32-потока,
+        # поэтому перенаправляем их в главный цикл Tkinter через root.after.
+        self.tray = SystemTrayIcon(
+            on_restore=lambda: self.root.after(0, self._tray_restore),
+            on_exit=lambda: self.root.after(0, self._quit_app),
+        )
+
         self._build_layout()
         self._rebuild_grid()
         self._apply_theme()
 
+        # Восстановление позиции окна после формирования сетки
         self.root.update_idletasks()
-        self._center_main_window()
-        self.root.deiconify()
+        self._apply_saved_position_or_center()
+
+        # Аргумент запуска «--minimized»: старт свёрнутым или сразу в трей
+        if "--minimized" in sys.argv[1:]:
+            if bool(self.config.get("minimize_to_tray", False)):
+                self.tray.show()
+            else:
+                self.root.deiconify()
+                self.root.iconify()
+        else:
+            self.root.deiconify()
+
+        # Крестик закрытия и кнопка сворачивания окна
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
+        self.root.bind("<Unmap>", self._on_unmap)
 
     @property
     def theme_key(self) -> str:
@@ -227,10 +255,56 @@ class LauncherApp:
                 command=lambda k=t_key: self._on_change_theme(k),
             )
 
+        # Подменю «Windows»: трей, позиция окна и автозапуск
+        self.windows_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        self.minimize_to_tray_var = tk.BooleanVar(
+            value=bool(self.config.get("minimize_to_tray", False))
+        )
+        self.remember_window_pos_var = tk.BooleanVar(
+            value=bool(self.config.get("remember_window_pos", False))
+        )
+        self.start_with_windows_var = tk.BooleanVar(
+            value=bool(self.config.get("start_with_windows", False))
+        )
+        self.start_minimized_var = tk.BooleanVar(
+            value=bool(self.config.get("start_minimized", False))
+        )
+
+        self.windows_menu.add_checkbutton(
+            label="Сворачивать в трей",
+            variable=self.minimize_to_tray_var,
+            command=self._on_toggle_minimize_to_tray,
+        )
+        self.windows_menu.add_checkbutton(
+            label="Запоминать положение окна",
+            variable=self.remember_window_pos_var,
+            command=self._on_toggle_remember_window_pos,
+        )
+        self.windows_menu.add_separator()
+        self.windows_menu.add_checkbutton(
+            label="Запускать с Windows",
+            variable=self.start_with_windows_var,
+            command=self._on_toggle_start_with_windows,
+        )
+        self.windows_menu.add_checkbutton(
+            label="Запускать свёрнутым",
+            variable=self.start_minimized_var,
+            command=self._on_toggle_start_minimized,
+            state="normal" if self.start_with_windows_var.get() else "disabled",
+        )
+        # Индекс пункта «Запускать свёрнутым» для изменения его состояния
+        self._minimized_item_index = self.windows_menu.index("end")
+
         self.options_menu.add_cascade(label="Размер сетки", menu=self.grid_menu)
         self.options_menu.add_cascade(label="Тема оформления", menu=self.theme_menu)
+        self.options_menu.add_cascade(label="Windows", menu=self.windows_menu)
         self.options_menu.add_separator()
-        self.options_menu.add_command(label="Выход", command=self.root.destroy)
+        self.options_menu.add_command(label="Экспорт настроек...", command=self._on_export_config)
+        self.options_menu.add_command(label="Импорт настроек...", command=self._on_import_config)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label="О программе", command=self._on_about)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label="Выход", command=self._quit_app)
 
         # Разделитель под верхней панелью
         self.top_sep = tk.Frame(self.root, height=1)
@@ -285,7 +359,13 @@ class LauncherApp:
             activeforeground=t["fg"],
         )
 
-        for menu in (self.options_menu, self.grid_menu, self.theme_menu, self.context_menu):
+        for menu in (
+            self.options_menu,
+            self.grid_menu,
+            self.theme_menu,
+            self.windows_menu,
+            self.context_menu,
+        ):
             menu.configure(
                 bg=t["popup_bg"],
                 fg=t["fg"],
@@ -316,6 +396,145 @@ class LauncherApp:
         x = max(12, (sw - w) // 2)
         y = max(12, (sh - h) // 2)
         self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    # ==================== Позиция окна ====================
+
+    def _apply_saved_position_or_center(self) -> None:
+        """Восстанавливает сохранённую позицию окна либо центрирует его на экране."""
+        self.root.update_idletasks()
+        win_w = self.root.winfo_reqwidth()
+        win_h = self.root.winfo_reqheight()
+        if bool(self.config.get("remember_window_pos", False)):
+            pos = validate_window_position(
+                self.config.get("window_x"),
+                self.config.get("window_y"),
+                win_w,
+                win_h,
+            )
+            if pos is not None:
+                x, y = pos
+                self.root.geometry(f"+{x}+{y}")
+                return
+        # Позиция не сохранялась или ушла за пределы экрана — центрируем
+        self._center_main_window()
+
+    def _save_window_pos(self) -> None:
+        """Сохраняет текущие координаты окна в конфиг, если это разрешено.
+
+        Позиция обновляется только для видимого окна в нормальном состоянии:
+        у свёрнутого и скрытого окна winfo_x/winfo_y возвращают служебные значения.
+        """
+        if not bool(self.config.get("remember_window_pos", False)):
+            return
+        try:
+            if self.root.state() != "normal":
+                return
+        except tk.TclError:
+            return
+        self.config["window_x"] = int(self.root.winfo_x())
+        self.config["window_y"] = int(self.root.winfo_y())
+        save_config(self.config)
+
+    # ==================== Закрытие, сворачивание и системный трей ====================
+
+    def _on_close_window(self) -> None:
+        """Обработка крестика: сворачивание в трей либо полный выход."""
+        self._save_window_pos()
+        if bool(self.config.get("minimize_to_tray", False)):
+            self.root.withdraw()
+            self.tray.show()
+        else:
+            self._quit_app()
+
+    def _on_unmap(self, _event: tk.Event) -> None:
+        """Сворачивание в трей при нажатии стандартной кнопки сворачивания."""
+        if not bool(self.config.get("minimize_to_tray", False)):
+            return
+        try:
+            if self.root.state() != "iconic":
+                return
+        except tk.TclError:
+            return
+        self._save_window_pos()
+        self.root.withdraw()
+        self.tray.show()
+
+    def _tray_restore(self) -> None:
+        """Восстановление окна из трея (вызывается в главном потоке Tkinter)."""
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.focus_force()
+        # Убираем иконку из трея, чтобы не дублировать окно на панели задач
+        self.tray.hide()
+
+    def _quit_app(self) -> None:
+        """Полный выход: сохранить позицию, уничтожить иконку трея, закрыть окно."""
+        self._save_window_pos()
+        self.tray.destroy()
+        self.root.destroy()
+
+    # ==================== Чекбоксы подменю «Windows» ====================
+
+    def _on_toggle_minimize_to_tray(self) -> None:
+        """Переключение «Сворачивать в трей»."""
+        self.config["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
+        save_config(self.config)
+
+    def _on_toggle_remember_window_pos(self) -> None:
+        """Переключение «Запоминать положение окна» с немедленным сохранением координат."""
+        enabled = bool(self.remember_window_pos_var.get())
+        self.config["remember_window_pos"] = enabled
+        if enabled:
+            self.root.update_idletasks()
+            try:
+                if self.root.state() == "normal":
+                    self.config["window_x"] = int(self.root.winfo_x())
+                    self.config["window_y"] = int(self.root.winfo_y())
+            except tk.TclError:
+                pass
+        save_config(self.config)
+
+    def _on_toggle_start_with_windows(self) -> None:
+        """Переключение «Запускать с Windows» с записью в реестр и откатом при ошибке."""
+        enabled = bool(self.start_with_windows_var.get())
+        minimized = bool(self.start_minimized_var.get()) if enabled else False
+        ok, err = set_windows_autostart(enabled, minimized)
+        if not ok:
+            # Откат чекбокса: реестр не изменялся
+            self.start_with_windows_var.set(not enabled)
+            messagebox.showerror(
+                APP_TITLE, err or "Не удалось изменить параметры автозапуска.",
+                parent=self.root,
+            )
+            return
+        self.config["start_with_windows"] = enabled
+        if not enabled:
+            # Свёрнутый запуск возможен только вместе с автозапуском
+            self.start_minimized_var.set(False)
+            self.config["start_minimized"] = False
+            self.windows_menu.entryconfigure(
+                self._minimized_item_index, state="disabled"
+            )
+        else:
+            self.windows_menu.entryconfigure(
+                self._minimized_item_index, state="normal"
+            )
+        save_config(self.config)
+
+    def _on_toggle_start_minimized(self) -> None:
+        """Переключение «Запускать свёрнутым» с записью в реестр и откатом при ошибке."""
+        minimized = bool(self.start_minimized_var.get())
+        ok, err = set_windows_autostart(True, minimized)
+        if not ok:
+            self.start_minimized_var.set(not minimized)
+            messagebox.showerror(
+                APP_TITLE, err or "Не удалось изменить параметры автозапуска.",
+                parent=self.root,
+            )
+            return
+        self.config["start_minimized"] = minimized
+        save_config(self.config)
 
     def _on_change_theme(self, new_theme: str) -> None:
         if new_theme not in THEMES or new_theme == self.theme_key:
@@ -361,6 +580,98 @@ class LauncherApp:
         self._apply_theme()
         self.root.update_idletasks()
         self.root.geometry("")
+
+    # ==================== Экспорт / импорт настроек и «О программе» ====================
+
+    def _on_export_config(self) -> None:
+        """Экспорт текущей конфигурации в JSON-файл (резервная копия)."""
+        target = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Экспорт настроек",
+            defaultextension=".json",
+            initialfile="LauncherPPK_backup.json",
+            filetypes=[
+                ("Файлы JSON", "*.json"),
+                ("Все файлы", "*.*"),
+            ],
+        )
+        if not target:
+            return
+        ok, err = export_config_to_file(target, self.config)
+        if not ok:
+            messagebox.showerror(
+                APP_TITLE, err or "Не удалось экспортировать настройки.",
+                parent=self.root,
+            )
+            return
+        messagebox.showinfo(
+            APP_TITLE,
+            f"Настройки успешно экспортированы в файл:\n{target}",
+            parent=self.root,
+        )
+
+    def _on_import_config(self) -> None:
+        """Импорт конфигурации из JSON-файла с полной синхронизацией интерфейса."""
+        source = filedialog.askopenfilename(
+            parent=self.root,
+            title="Импорт настроек",
+            filetypes=[
+                ("Файлы JSON", "*.json"),
+                ("Все файлы", "*.*"),
+            ],
+        )
+        if not source:
+            return
+        imported_cfg, err = import_config_from_file(source)
+        if imported_cfg is None:
+            # Текущие настройки не изменяются
+            messagebox.showerror(
+                APP_TITLE, err or "Не удалось импортировать настройки.",
+                parent=self.root,
+            )
+            return
+
+        old_rows = int(self.config["rows"])
+        old_cols = int(self.config["cols"])
+
+        self.config = imported_cfg
+        save_config(self.config)
+
+        # Синхронизация автозапуска Windows с импортированными настройками
+        enabled = bool(self.config.get("start_with_windows", False))
+        minimized = bool(self.config.get("start_minimized", False))
+        ok, reg_err = set_windows_autostart(enabled, minimized)
+        if not ok:
+            messagebox.showerror(
+                APP_TITLE,
+                "Настройки импортированы, но не удалось обновить параметры автозапуска:\n"
+                + (reg_err or "неизвестная ошибка"),
+                parent=self.root,
+            )
+
+        # Обновление чекбоксов подменю «Windows» и состояния «Запускать свёрнутым»
+        self.minimize_to_tray_var.set(bool(self.config.get("minimize_to_tray", False)))
+        self.remember_window_pos_var.set(bool(self.config.get("remember_window_pos", False)))
+        self.start_with_windows_var.set(enabled)
+        self.start_minimized_var.set(minimized)
+        self.windows_menu.entryconfigure(
+            self._minimized_item_index,
+            state="normal" if enabled else "disabled",
+        )
+
+        # Обновление пункта размера сетки, сетки, темы и позиции окна
+        self.grid_var.set(f"{self.config['rows']}x{self.config['cols']}")
+        self.theme_var.set(self.theme_key)
+        self._rebuild_grid()
+        self._apply_theme()
+        if (old_rows, old_cols) != (int(self.config["rows"]), int(self.config["cols"])):
+            self.root.update_idletasks()
+            self.root.geometry("")
+            self._apply_saved_position_or_center()
+
+    def _on_about(self) -> None:
+        """Открывает модальное окно «О программе»."""
+        show_about_dialog(self.root, self.theme_key)
 
     def _on_tile_left_click(self, index: int) -> None:
         slots = self.config["slots"]
