@@ -9,6 +9,7 @@ LauncherPPK v09 — модуль ядра (core_v09.py).
 import ctypes
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -21,8 +22,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "10.0"
-APP_RELEASE_DATE = "16.12.2026"
+APP_VERSION = "12.004"
+APP_RELEASE_DATE = "17.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 APP_LICENSE = "Условия лицензии уточняются"
@@ -70,6 +71,13 @@ DEFAULT_COLS = 2
 BUTTON_WIDTH = 188
 BUTTON_HEIGHT = 38
 ICON_SIZE = 18
+
+# Максимальная длина пользовательского названия кнопки (символов)
+MAX_BUTTON_LABEL_LEN = 48
+
+# Порог длины названия (символов), после которого текст на кнопке
+# с большой вероятностью будет сокращён с многоточием «…»
+BUTTON_LABEL_WARN_LEN = 34
 
 # Типы слотов
 KIND_EMPTY = "empty"
@@ -233,6 +241,7 @@ THEMES: Dict[str, Dict[str, str]] = {
         "fg": "#1A1A1A",
         "fg_muted": "#6E6E6E",
         "fg_disabled": "#A0A0A0",
+        "fg_error": "#C42B1C",
         "accent": "#0078D7",
         "accent_fg": "#FFFFFF",
         "entry_bg": "#FFFFFF",
@@ -253,6 +262,7 @@ THEMES: Dict[str, Dict[str, str]] = {
         "fg": "#2E2614",
         "fg_muted": "#7A6D52",
         "fg_disabled": "#AFA388",
+        "fg_error": "#B34700",
         "accent": "#C47F17",
         "accent_fg": "#FFFFFF",
         "entry_bg": "#FFFDF7",
@@ -273,6 +283,7 @@ THEMES: Dict[str, Dict[str, str]] = {
         "fg": "#E6E8EB",
         "fg_muted": "#9AA0A6",
         "fg_disabled": "#666A70",
+        "fg_error": "#F28B82",
         "accent": "#3574F0",
         "accent_fg": "#FFFFFF",
         "entry_bg": "#252629",
@@ -729,6 +740,47 @@ def resize_slots(
                     dropped += 1
 
     return new_slots, dropped
+
+
+def is_slot_target_available(slot: Dict[str, Any]) -> bool:
+    """
+    Проверяет доступность назначенного пути для слота типа «файл».
+
+    Для слотов иных типов (пустой, служба, URL) всегда возвращает True.
+    Для KIND_FILE проверяет существование локального пути с раскрытием
+    переменных среды.UNC-сетевые пути (\\\\server\\share или //server/share)
+    считаются доступными без вызова os.path.exists() — проверка сетевых
+    путей может блокировать интерфейс на 20–30 секунд. Для системных команд
+    без разделителей каталогов и буквы диска (например, "notepad.exe")
+    дополнительно используется поиск по системному PATH через shutil.which().
+    При ошибке ОС (OSError) возвращается True, чтобы не выдавать ложное
+    предупреждение.
+    """
+    if not isinstance(slot, dict) or slot.get("kind") != KIND_FILE:
+        return True
+
+    target = str(slot.get("target", "")).strip().strip('"').strip("'")
+    if not target:
+        return False
+
+    # Раскрытие переменных среды (%ProgramFiles%, %USERPROFILE% и т. п.)
+    path = os.path.expandvars(target).strip().strip('"').strip("'")
+
+    # Сетевые UNC-пути — быстрый возврат True без обращения к сети
+    if path.startswith("\\\\") or path.startswith("//"):
+        return True
+
+    # Команда без разделителей каталогов и буквы диска (например,
+    # "notepad.exe", "calc.exe") — ищем её также по системному PATH
+    has_separator = ("\\" in path) or ("/" in path)
+    has_drive = len(path) >= 2 and path[0].isalpha() and path[1] == ":"
+    if not has_separator and not has_drive:
+        return os.path.exists(path) or shutil.which(path) is not None
+
+    try:
+        return os.path.exists(path)
+    except OSError:
+        return True
 
 
 def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
@@ -1410,8 +1462,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v10.py, расположенному рядом с core_v10.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v10.py")
+    """Возвращает путь к main_v12.py, расположенному рядом с core_v12.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v12.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:
@@ -1419,7 +1471,7 @@ def build_autostart_command(minimized: bool = False) -> str:
     Формирует строку запуска для автозагрузки Windows.
 
     Для EXE-сборки (sys.frozen) используется только путь к исполняемому файлу,
-    иначе — путь к python и main_v10.py. При minimized=True добавляется
+    иначе — путь к python и main_v12.py. При minimized=True добавляется
     аргумент « --minimized».
     """
     if getattr(sys, "frozen", False):

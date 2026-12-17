@@ -16,22 +16,25 @@ import webbrowser
 from tkinter import filedialog
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from core_v10 import (
+from core_v12 import (
     APP_AUTHOR,
     APP_LICENSE,
     APP_NAME,
     APP_RELEASE_DATE,
     APP_SITE,
     APP_VERSION,
+    BUTTON_LABEL_WARN_LEN,
     KIND_FILE,
     KIND_SERVICE,
     KIND_URL,
+    MAX_BUTTON_LABEL_LEN,
     SERVICES,
     SERVICES_BY_ID,
     THEMES,
     derive_file_label,
     derive_url_label,
     get_app_icon_path,
+    is_slot_target_available,
     make_file_slot,
     make_service_slot,
     make_url_slot,
@@ -44,6 +47,10 @@ CHOICE_FILE = "__file__"
 
 FONT_UI = ("Segoe UI", 9)
 FONT_UI_BOLD = ("Segoe UI", 9, "bold")
+
+# Цвет предупреждающего счётчика символов и подсказки при длинном
+# названии кнопки (тёмно-оранжевый/янтарный, читаем во всех трёх темах)
+LABEL_WARN_FG = "#C2410C"
 
 
 def apply_window_icon(window: tk.Misc) -> None:
@@ -317,6 +324,8 @@ class AssignDialog:
 
         self._build_ui()
         self._init_from_slot(initial_slot)
+        # Первичная синхронизация счётчика символов с уже заполненным полем
+        self._update_label_counter()
 
         self.win.protocol("WM_DELETE_WINDOW", self._on_cancel)
         self.win.bind("<Escape>", self._on_escape, add="+")
@@ -432,18 +441,39 @@ class AssignDialog:
         )
         self.browse_btn.pack(side="right", padx=(6, 0), ipady=1)
 
-        # 3. Название кнопки
+        # 3. Название кнопки (заголовок + компактный счётчик символов справа)
+        label_header = tk.Frame(self.win, bg=t["bg"])
+        label_header.pack(fill="x", pady=(0, 3))
+
         tk.Label(
-            self.win,
+            label_header,
             text="Название кнопки:",
             font=FONT_UI,
             fg=t["fg"],
             bg=t["bg"],
             anchor="w",
-        ).pack(fill="x", pady=(0, 3))
+        ).pack(side="left")
+
+        self.label_counter_var = tk.StringVar(value=f"0 / {MAX_BUTTON_LABEL_LEN}")
+        self.label_counter_lbl = tk.Label(
+            label_header,
+            textvariable=self.label_counter_var,
+            font=FONT_UI,
+            fg=t["fg_muted"],
+            bg=t["bg"],
+        )
+        self.label_counter_lbl.pack(side="right")
 
         self.label_var = tk.StringVar()
         self.label_var.trace_add("write", self._on_label_changed)
+
+        # Жёсткое ограничение длины названия кнопки (MAX_BUTTON_LABEL_LEN)
+        # и счётчик символов — единым обработчиком trace_add("write", ...):
+        # в отличие от validate="key", это ограничение не сбрасывается
+        # при программном изменении поля через .set() (например, при выборе
+        # службы из списка) и работает при любом способе ввода и вставки.
+        self._label_limit_guard = False
+        self.label_var.trace_add("write", self._on_label_var_write)
 
         self.label_entry = tk.Entry(
             self.win,
@@ -455,7 +485,20 @@ class AssignDialog:
             relief="solid",
             bd=1,
         )
-        self.label_entry.pack(fill="x", pady=(0, 8), ipady=3)
+        self.label_entry.pack(fill="x", pady=(0, 2), ipady=3)
+
+        # Строка-подсказка о возможном сокращении названия на кнопке.
+        # Виджет присутствует всегда (пустой текст сохраняет высоту),
+        # поэтому раскладка диалога не «прыгает» при вводе.
+        self.label_warn_var = tk.StringVar(value="")
+        tk.Label(
+            self.win,
+            textvariable=self.label_warn_var,
+            font=FONT_UI,
+            fg=LABEL_WARN_FG,
+            bg=t["bg"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
 
         # 4. Аргументы запуска
         tk.Label(
@@ -762,6 +805,47 @@ class AssignDialog:
             return
         self._label_manually_edited = bool(self.label_var.get().strip())
 
+    def _on_label_var_write(self, *_: Any) -> None:
+        """
+        Единый обработчик изменения поля «Название кнопки».
+
+        1) Жёстко обрезает значение до MAX_BUTTON_LABEL_LEN символов при
+           любом способе изменения (ввод, вставка, программный .set()).
+           Флаг _label_limit_guard защищает от рекурсии при собственном .set().
+        2) Обновляет счётчик символов и подсказку уже по финальному
+           (обрезанному) значению.
+        """
+        if self._label_limit_guard:
+            return
+        value = self.label_var.get()
+        if len(value) > MAX_BUTTON_LABEL_LEN:
+            self._label_limit_guard = True
+            try:
+                self.label_var.set(value[:MAX_BUTTON_LABEL_LEN])
+            finally:
+                self._label_limit_guard = False
+        self._update_label_counter()
+
+    def _update_label_counter(self, *_: Any) -> None:
+        """
+        Обновляет счётчик символов «{len} / 48» и подсказку о сокращении.
+
+        При длине более BUTTON_LABEL_WARN_LEN счётчик выделяется
+        предупреждающим цветом и показывается подсказка о многоточии
+        на кнопке. Вызывается при любом изменении поля, включая
+        программные .set() (не зависит от _updating_fields).
+        """
+        length = len(self.label_var.get())
+        self.label_counter_var.set(f"{length} / {MAX_BUTTON_LABEL_LEN}")
+        if length > BUTTON_LABEL_WARN_LEN:
+            self.label_counter_lbl.configure(fg=LABEL_WARN_FG)
+            self.label_warn_var.set(
+                "Длинное название будет сокращено на кнопке"
+            )
+        else:
+            self.label_counter_lbl.configure(fg=self.theme["fg_muted"])
+            self.label_warn_var.set("")
+
     def _on_escape(self, event: Optional[tk.Event] = None) -> str:
         # Послойная обработка Esc: сначала закрываем открытый список, затем сам диалог
         if self.dropdown is not None:
@@ -777,7 +861,8 @@ class AssignDialog:
         return "break"
 
     def _on_save(self) -> None:
-        label_text = self.label_var.get().strip()
+        # Страховочная обрезка: название не длиннее MAX_BUTTON_LABEL_LEN
+        label_text = self.label_var.get().strip()[:MAX_BUTTON_LABEL_LEN]
 
         if self.selected_key == CHOICE_URL:
             raw_url = self.target_var.get().strip()
@@ -794,6 +879,23 @@ class AssignDialog:
             filepath = self.target_var.get().strip().strip('"')
             if not filepath:
                 self.error_var.set("Выберите программу или файл через «Обзор...».")
+                self.target_entry.focus_set()
+                return
+            # Сборка 12.003: не сохраняем заведомо нерабочее назначение —
+            # проверяем существование локального пути (с поддержкой поиска
+            # системных команд через shutil.which в is_slot_target_available)
+            if not is_slot_target_available(make_file_slot(filepath)):
+                # Сборка 12.004: темизированное окно «Файл не найден» вместо
+                # системного messagebox.showwarning; Esc закрывает только его,
+                # AssignDialog остаётся открытым
+                show_warning_dialog(
+                    self.win,
+                    "Файл не найден",
+                    "Указанный файл или программа не найдены:\n{0}\n\n"
+                    "Выберите существующий файл через кнопку «Обзор…» или "
+                    "исправьте путь.".format(filepath),
+                    self.theme,
+                )
                 self.target_entry.focus_set()
                 return
             self.result = make_file_slot(
@@ -931,6 +1033,90 @@ def ask_confirm_dialog(
     win.focus_set()
     parent.wait_window(win)
     return answer["ok"]
+
+
+def show_warning_dialog(
+    parent: tk.Misc,
+    title: str,
+    message: str,
+    theme: Dict[str, str],
+) -> None:
+    """
+    Темизированный информационный диалог-предупреждение с одной кнопкой «Закрыть».
+
+    Полностью оформляется в цветах переданной темы («Стандартная Windows»,
+    «День», «Ночь») без системного tkinter.messagebox: фон окна — theme["bg"],
+    панель сообщения — theme["panel_bg"] в рамке theme["border"], кнопка —
+    акцентная theme["accent"]. Иконка приложения — через apply_window_icon,
+    окно центрируется над родительским (center_on_parent). Закрывается по
+    кнопке «Закрыть», клавишам Esc и Enter и крестику; после закрытия фокус
+    возвращается в родительское окно.
+    """
+    win = tk.Toplevel(parent)
+    win.withdraw()
+    win.title(title)
+    win.resizable(False, False)
+    win.transient(parent)
+    win.configure(bg=theme["bg"], padx=16, pady=14)
+    apply_window_icon(win)
+
+    # Панель сообщения в рамке цвета темы
+    panel = tk.Frame(win, bg=theme["border"], padx=1, pady=1)
+    panel.pack(fill="x", pady=(0, 12))
+    inner = tk.Frame(panel, bg=theme["panel_bg"], padx=12, pady=10)
+    inner.pack(fill="x")
+
+    tk.Label(
+        inner,
+        text=message,
+        font=FONT_UI,
+        fg=theme["fg"],
+        bg=theme["panel_bg"],
+        justify="left",
+        wraplength=320,
+        anchor="w",
+    ).pack(fill="x")
+
+    btn_bar = tk.Frame(win, bg=theme["bg"])
+    btn_bar.pack(fill="x")
+
+    def on_close(event: Optional[tk.Event] = None) -> str:
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+        return "break"
+
+    tk.Button(
+        btn_bar,
+        text="Закрыть",
+        font=FONT_UI_BOLD,
+        fg=theme["accent_fg"],
+        bg=theme["accent"],
+        activebackground=theme["accent"],
+        activeforeground=theme["accent_fg"],
+        relief="solid",
+        bd=1,
+        width=11,
+        command=on_close,
+    ).pack(side="right")
+
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    win.bind("<Escape>", on_close)
+    win.bind("<Return>", on_close)
+
+    center_on_parent(win, parent)
+    win.deiconify()
+    win.grab_set()
+    win.focus_set()
+    parent.wait_window(win)
+
+    # Возврат фокуса в родительское окно после закрытия
+    try:
+        parent.focus_set()
+    except Exception:
+        pass
 
 
 def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:

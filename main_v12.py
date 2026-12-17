@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v09 — главный модуль приложения (main_v09.py).
+LauncherPPK v12 — главный модуль приложения (main_v12.py).
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
@@ -10,14 +10,17 @@ LauncherPPK v09 — главный модуль приложения (main_v09.p
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from typing import Any, Dict, List, Optional
+from tkinter import font as tkfont
+from typing import Any, Dict, List, Optional, Tuple
 
-from core_v10 import (
+from core_v12 import (
     APP_TITLE,
     APP_VERSION,
     BUTTON_HEIGHT,
     BUTTON_WIDTH,
+    ICON_SIZE,
     KIND_EMPTY,
+    KIND_FILE,
     MAX_GRID,
     MIN_GRID,
     THEMES,
@@ -29,17 +32,132 @@ from core_v10 import (
     import_config_from_file,
     launch_slot,
     load_config,
+    is_slot_target_available,
     make_empty_slot,
     resize_slots,
     save_config,
     set_windows_autostart,
     validate_window_position,
 )
-from dialogs_v10 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog
+from dialogs_v12 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
 FONT_BTN_EMPTY = ("Segoe UI", 9)
+
+# Геометрия кнопок сетки (сборка 11.002):
+# ширина рассчитывается динамически по текстам кнопок в диапазоне
+# от BTN_MIN_WIDTH до BTN_MAX_WIDTH пикселей.
+BTN_MIN_WIDTH = 155
+BTN_MAX_WIDTH = 215
+BTN_TWO_LINE_EXTRA = 5  # запас высоты кнопки при переносе названия на 2 строки
+
+# Текстовый префикс предупреждения о недоступном пути (сборка 12.002):
+# используем текстовый префикс «[!] », а не отдельную иконку, чтобы не
+# ломать высоту строки Segoe UI на 2-строчных кнопках.
+WARN_PREFIX = "[!] "
+
+# Горизонтальные отступы кнопки: левый край, иконка 18x18, зазор, правый край
+ICON_LEFT_PAD = 10
+ICON_TEXT_GAP = 8
+BTN_RIGHT_PAD = 8
+BUTTON_CONTENT_OVERHEAD = ICON_LEFT_PAD + ICON_SIZE + ICON_TEXT_GAP + BTN_RIGHT_PAD
+
+
+def _raw_slot_label(slot: Dict[str, Any]) -> str:
+    """Возвращает исходный текст кнопки сетки (с пометкой «[Адм.]», если требуется)."""
+    if not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY:
+        return "Назначить"
+    raw_label = str(slot.get("label", "")).strip() or "Без названия"
+    if slot.get("admin"):
+        raw_label = f"{raw_label} [Адм.]"
+    return raw_label
+
+
+def _ellipsize_text(text: str, font_obj: tkfont.Font, avail_width: int) -> str:
+    """Обрезает текст с многоточием «…», чтобы он гарантированно помещался по ширине."""
+    if font_obj.measure(text) <= avail_width:
+        return text
+    ellipsis = "…"
+    # Двоичный поиск максимальной длины префикса, помещающейся вместе с «…»
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font_obj.measure(text[:mid] + ellipsis) <= avail_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo > 0:
+        return text[:lo].rstrip() + ellipsis
+    return ellipsis
+
+
+def _layout_button_label(
+    text: str,
+    font_obj: tkfont.Font,
+    avail_width: int,
+) -> Tuple[str, bool]:
+    """
+    Готовит текст кнопки к отрисовке.
+
+    Возвращает (текст_для_отрисовки, признак_двух_строк):
+    - одна строка, если название целиком помещается;
+    - две строки с переносом по словам, если в одну не помещается:
+      выбирается такое разбиение, при котором обе строки целиком
+      помещаются в доступную ширину (наиболее сбалансированное);
+    - если текст не умещается даже в две строки, первая строка формируется
+      жадно из слов без обрезки, а многоточием «…» помечается ТОЛЬКО вторая
+      строка — многоточие в конце первой строки не появляется никогда.
+    """
+    if font_obj.measure(text) <= avail_width:
+        return text, False
+
+    words = text.split()
+    if len(words) >= 2:
+        # 1. Ищем разбиение, при котором ОБЕ строки целиком помещаются
+        #    в доступную ширину. Из подходящих выбираем наиболее
+        #    сбалансированное по длине (меньшая максимальная строка,
+        #    при равенстве — меньшая разница длин).
+        best: Optional[Tuple[Tuple[int, int], str, str]] = None
+        for i in range(1, len(words)):
+            first = " ".join(words[:i])
+            second = " ".join(words[i:])
+            w1 = font_obj.measure(first)
+            w2 = font_obj.measure(second)
+            if w1 > avail_width or w2 > avail_width:
+                continue
+            key = (max(w1, w2), abs(w1 - w2))
+            if best is None or key < best[0]:
+                best = (key, first, second)
+        if best is not None:
+            _, first, second = best
+            return f"{first}\n{second}", True
+
+        # 2. Текст не умещается в две строки целиком. Формируем первую
+        #    строку жадно: добавляем слова слева направо, пока они
+        #    помещаются в доступную ширину БЕЗ многоточия. Многоточие
+        #    применяется только ко второй строке (остатку слов).
+        first_words: List[str] = []
+        while len(first_words) < len(words) - 1:
+            candidate = " ".join(first_words + [words[len(first_words)]])
+            if font_obj.measure(candidate) <= avail_width:
+                first_words.append(words[len(first_words)])
+            else:
+                break
+        if first_words:
+            first = " ".join(first_words)
+            remainder = " ".join(words[len(first_words):])
+            second = _ellipsize_text(remainder, font_obj, avail_width)
+            return f"{first}\n{second}", True
+
+        # 3. Даже первое слово длиннее ширины кнопки: обрезаем его
+        #    с многоточием на первой строке, остаток переносим на вторую.
+        first = _ellipsize_text(words[0], font_obj, avail_width)
+        second = _ellipsize_text(" ".join(words[1:]), font_obj, avail_width)
+        return f"{first}\n{second}", True
+
+    # Одно сверхдлинное слово — одна строка с обрезкой
+    return _ellipsize_text(text, font_obj, avail_width), False
 
 
 class GridTile:
@@ -96,8 +214,24 @@ class GridTile:
             widget.bind("<ButtonRelease-1>", self._on_release)
             widget.bind("<Button-3>", self._on_rclick)
 
-    def render(self, slot: Dict[str, Any], theme: Dict[str, str], icon_img: tk.PhotoImage) -> None:
-        """Обновляет внешний вид плитки под текущий слот и тему."""
+    def render(
+        self,
+        slot: Dict[str, Any],
+        theme: Dict[str, str],
+        icon_img: tk.PhotoImage,
+        layout: Optional[Dict[str, Any]] = None,
+        unavailable: bool = False,
+    ) -> None:
+        """
+        Обновляет внешний вид плитки под текущий слот и тему.
+
+        Параметры layout (если передан) задают единые для всей сетки
+        ширину/высоту кнопки, доступную ширину текста и уже подготовленный
+        текст подписи (вплоть до переноса на две строки).
+
+        Признак unavailable (сборка 12.002) окрашивает иконку и текст
+        кнопки в theme["fg_error"], сохраняя шрифт и геометрию без изменений.
+        """
         self._icon_ref = icon_img
         is_empty = not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY
 
@@ -105,16 +239,23 @@ class GridTile:
         self._bg_hover = theme["btn_hover"]
         self._bg_active = theme["btn_active"]
 
-        fg_color = theme["fg_muted"] if is_empty else theme["fg"]
+        if unavailable:
+            # Недоступный путь: цвет ошибки во всех темах
+            fg_color = theme["fg_error"]
+        else:
+            fg_color = theme["fg_muted"] if is_empty else theme["fg"]
         font_use = FONT_BTN_EMPTY if is_empty else FONT_BTN
 
-        if is_empty:
-            display_text = "Назначить"
+        if layout is not None:
+            display_text = str(layout.get("text", ""))
+            self.inner.configure(
+                width=int(layout.get("width", BUTTON_WIDTH)),
+                height=int(layout.get("height", BUTTON_HEIGHT)),
+            )
+            self.text_lbl.configure(wraplength=int(layout.get("text_avail", BUTTON_WIDTH)))
         else:
-            raw_label = str(slot.get("label", "")).strip() or "Без названия"
-            if slot.get("admin"):
-                raw_label = f"{raw_label} [Адм.]"
-            display_text = self._truncate_label(raw_label)
+            # Резервный вариант без расчёта макета сетки
+            display_text = self._truncate_label(_raw_slot_label(slot))
 
         self.border_frame.configure(bg=theme["border"])
         self.icon_lbl.configure(image=self._icon_ref, bg=self._bg_normal)
@@ -172,6 +313,8 @@ class LauncherApp:
         self.config: Dict[str, Any] = load_config()
         self.icon_cache: Dict[str, tk.PhotoImage] = {}
         self.tiles: List[GridTile] = []
+        # Шрифт-измеритель для расчёта ширины кнопок по текстам подписей
+        self._label_font = tkfont.Font(font=FONT_BTN)
 
         # Иконка системного трея. Коллбэки вызываются из фонового Win32-потока,
         # поэтому перенаправляем их в главный цикл Tkinter через root.after.
@@ -184,8 +327,10 @@ class LauncherApp:
         self._rebuild_grid()
         self._apply_theme()
 
+        # Первоначальная подгонка окна под текущую сетку (сброс старого размера)
+        self._fit_window_to_grid()
+
         # Восстановление позиции окна после формирования сетки
-        self.root.update_idletasks()
         self._apply_saved_position_or_center()
 
         # Аргумент запуска «--minimized»: старт свёрнутым или сразу в трей
@@ -271,7 +416,7 @@ class LauncherApp:
         )
 
         self.windows_menu.add_checkbutton(
-            label="Сворачивать в трей",
+            label="Сворачивать и закрывать в трей",
             variable=self.minimize_to_tray_var,
             command=self._on_toggle_minimize_to_tray,
         )
@@ -333,6 +478,13 @@ class LauncherApp:
         rows = int(self.config["rows"])
         cols = int(self.config["cols"])
 
+        # Сброс конфигурации всех колонок и строк до максимального размера сетки,
+        # чтобы удалённые колонки не резервировали ширину при уменьшении сетки
+        for c in range(MAX_GRID):
+            self.grid_frame.grid_columnconfigure(c, weight=0, uniform="", minsize=0)
+        for r in range(MAX_GRID):
+            self.grid_frame.grid_rowconfigure(r, weight=0, uniform="", minsize=0)
+
         for r in range(rows):
             for c in range(cols):
                 idx = r * cols + c
@@ -344,6 +496,92 @@ class LauncherApp:
                 )
                 tile.border_frame.grid(row=r, column=c, padx=4, pady=4)
                 self.tiles.append(tile)
+
+        # Одинаковая ширина всех колонок текущей сетки (uniform columns)
+        for c in range(cols):
+            self.grid_frame.grid_columnconfigure(c, uniform=1)
+
+    def _compute_grid_metrics(self) -> Dict[str, Any]:
+        """
+        Рассчитывает единую ширину/высоту кнопок и подготовленные тексты
+        подписей для текущей сетки по фактическим текстам кнопок.
+
+        Тексты подписей готовятся через _layout_button_label() с учётом
+        новой логики переноса: при разбиении на две строки многоточие
+        «…» добавляется только ко второй строке, первая строка всегда
+        выводится целиком (кроме случая, когда одно слово длиннее кнопки).
+        Ширина кнопок рассчитывается так же, как прежде, — по самым длинным
+        исходным подписям в диапазоне BTN_MIN_WIDTH..BTN_MAX_WIDTH, а
+        итоговый text_avail передаётся в новую логику переноса.
+        """
+        font_obj = self._label_font
+        slots = self.config["slots"]
+
+        # Признак недоступности пути для каждого слота (сборка 12.002):
+        # проверяется только тип KIND_FILE; для недоступных слотов к
+        # подписи добавляется текстовый префикс WARN_PREFIX.
+        unavailable: List[bool] = [
+            isinstance(s, dict) and s.get("kind") == KIND_FILE
+            and not is_slot_target_available(s)
+            for s in slots
+        ]
+        raw_labels = [
+            (WARN_PREFIX + _raw_slot_label(s) if bad else _raw_slot_label(s))
+            for s, bad in zip(slots, unavailable)
+        ]
+
+        max_text_w = 0
+        for text in raw_labels:
+            measured = font_obj.measure(text)
+            if measured > max_text_w:
+                max_text_w = measured
+
+        button_w = min(
+            max(max_text_w + BUTTON_CONTENT_OVERHEAD, BTN_MIN_WIDTH),
+            BTN_MAX_WIDTH,
+        )
+        text_avail = button_w - BUTTON_CONTENT_OVERHEAD
+
+        texts: List[str] = []
+        has_two_lines = False
+        for text in raw_labels:
+            laid_out, two_lines = _layout_button_label(text, font_obj, text_avail)
+            texts.append(laid_out)
+            has_two_lines = has_two_lines or two_lines
+
+        button_h = BUTTON_HEIGHT + (BTN_TWO_LINE_EXTRA if has_two_lines else 0)
+        return {
+            "width": button_w,
+            "height": button_h,
+            "text_avail": text_avail,
+            "texts": texts,
+            "unavailable": unavailable,
+        }
+
+    def _fit_window_to_grid(self) -> None:
+        """
+        Подгоняет размер окна под текущую сетку и не даёт ему выйти
+        за границы монитора. Позиция окна сохраняется.
+        """
+        # Сбрасываем зафиксированный размер окна, чтобы Tkinter пересчитал
+        # требуемые размеры на основе текущего содержимого сетки
+        self.root.wm_geometry("")
+        self.root.update_idletasks()
+        try:
+            state = self.root.state()
+        except tk.TclError:
+            state = "normal"
+        w = self.root.winfo_reqwidth()
+        h = self.root.winfo_reqheight()
+        if state != "normal":
+            # Окно скрыто или свёрнуто — обновляем только размер
+            self.root.geometry(f"{w}x{h}")
+            return
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = min(int(self.root.winfo_x()), max(0, sw - w - 8))
+        y = min(int(self.root.winfo_y()), max(0, sh - h - 40))
+        self.root.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
 
     def _apply_theme(self) -> None:
         t = self.theme
@@ -379,13 +617,26 @@ class LauncherApp:
     def _refresh_tiles(self) -> None:
         t = self.theme
         slots = self.config["slots"]
+        metrics = self._compute_grid_metrics()
+        texts = metrics["texts"]
+        unavailable_flags = metrics["unavailable"]
         for idx, tile in enumerate(self.tiles):
             slot = slots[idx] if idx < len(slots) else make_empty_slot()
             is_empty = not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY
+            unavailable = bool(unavailable_flags[idx]) if idx < len(unavailable_flags) else False
             icon_key = get_slot_icon_key(slot)
-            icon_color = t["fg_muted"] if is_empty else t["accent"]
+            if unavailable:
+                icon_color = t["fg_error"]
+            else:
+                icon_color = t["fg_muted"] if is_empty else t["accent"]
             icon_img = self._get_icon(icon_key, icon_color)
-            tile.render(slot, t, icon_img)
+            layout = {
+                "width": metrics["width"],
+                "height": metrics["height"],
+                "text_avail": metrics["text_avail"],
+                "text": texts[idx] if idx < len(texts) else "",
+            }
+            tile.render(slot, t, icon_img, layout, unavailable=unavailable)
 
     def _center_main_window(self) -> None:
         self.root.update_idletasks()
@@ -477,7 +728,7 @@ class LauncherApp:
     # ==================== Чекбоксы подменю «Windows» ====================
 
     def _on_toggle_minimize_to_tray(self) -> None:
-        """Переключение «Сворачивать в трей»."""
+        """Переключение «Сворачивать и закрывать в трей»."""
         self.config["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
         save_config(self.config)
 
@@ -578,8 +829,7 @@ class LauncherApp:
 
         self._rebuild_grid()
         self._apply_theme()
-        self.root.update_idletasks()
-        self.root.geometry("")
+        self._fit_window_to_grid()
 
     # ==================== Экспорт / импорт настроек и «О программе» ====================
 
@@ -665,9 +915,10 @@ class LauncherApp:
         self._rebuild_grid()
         self._apply_theme()
         if (old_rows, old_cols) != (int(self.config["rows"]), int(self.config["cols"])):
-            self.root.update_idletasks()
-            self.root.geometry("")
             self._apply_saved_position_or_center()
+        else:
+            # Размер сетки не менялся, но тексты кнопок могли измениться
+            self._fit_window_to_grid()
 
     def _on_about(self) -> None:
         """Открывает модальное окно «О программе»."""
@@ -681,6 +932,27 @@ class LauncherApp:
 
         if not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY:
             self._open_assign_dialog(index, initial_slot=None)
+            return
+
+        # Сборка 12.002: недоступный локальный путь — не запускаем, а
+        # предлагаем исправить назначение через диалог подтверждения.
+        if slot.get("kind") == KIND_FILE and not is_slot_target_available(slot):
+            target = str(slot.get("target", "")).strip().strip('"').strip("'")
+            go_edit = ask_confirm_dialog(
+                parent=self.root,
+                title="Путь недоступен",
+                message=(
+                    f"Файл или программа не найдена по пути:\n{target}\n\n"
+                    "Открыть окно назначения кнопки для исправления?"
+                ),
+                confirm_text="Изменить",
+                theme_key=self.theme_key,
+            )
+            if go_edit:
+                self._open_assign_dialog(index, initial_slot=slot)
+            # После закрытия диалога обновляем плитки на случай,
+            # если пользователь изменил назначение
+            self._refresh_tiles()
             return
 
         ok, err_msg = launch_slot(slot)
@@ -722,6 +994,7 @@ class LauncherApp:
             self.config["slots"][index] = dlg.result
             save_config(self.config)
             self._refresh_tiles()
+            self._fit_window_to_grid()
 
     def _confirm_reset_slot(self, index: int) -> None:
         slot = self.config["slots"][index]
@@ -737,6 +1010,7 @@ class LauncherApp:
             self.config["slots"][index] = make_empty_slot()
             save_config(self.config)
             self._refresh_tiles()
+            self._fit_window_to_grid()
 
 
 def main() -> None:
