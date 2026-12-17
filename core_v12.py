@@ -7,6 +7,7 @@ LauncherPPK v09 — модуль ядра (core_v09.py).
 """
 
 import ctypes
+import datetime
 import json
 import os
 import shutil
@@ -22,8 +23,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "12.004"
-APP_RELEASE_DATE = "17.12.2026"
+APP_VERSION = "12.007"
+APP_RELEASE_DATE = "18.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 APP_LICENSE = "Условия лицензии уточняются"
@@ -502,28 +503,124 @@ def default_config() -> Dict[str, Any]:
     }
 
 
+def _backup_broken_config(cfg_path: str) -> Optional[str]:
+    """
+    Сборка 12.006: создаёт резервную копию повреждённого config.json.
+
+    Если файл существует и не пустой, копирует его (shutil.copy2) в файл
+    вида config.json.broken_YYYYMMDD_HHMMSS.bak в той же папке (при
+    совпадении имени — config.json.bak). Возвращает полный путь к
+    резервной копии или None, если файл пуст/отсутствует либо копирование
+    завершилось ошибкой.
+    """
+    try:
+        if not os.path.isfile(cfg_path) or os.path.getsize(cfg_path) <= 0:
+            return None
+        folder = os.path.dirname(os.path.abspath(cfg_path)) or "."
+        base = os.path.basename(cfg_path)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = os.path.join(folder, f"{base}.broken_{stamp}.bak")
+        if os.path.exists(backup_path):
+            backup_path = os.path.join(folder, base + ".bak")
+        shutil.copy2(cfg_path, backup_path)
+        return backup_path
+    except (OSError, shutil.Error):
+        return None
+
+
 def load_config(path: Optional[str] = None) -> Dict[str, Any]:
-    """Загружает config.json и при необходимости мигрирует его до v09."""
+    """
+    Загружает config.json и при необходимости мигрирует его до актуального формата.
+
+    Сборка 12.006: расширенная диагностика ошибок конфигурации. Если файл не
+    читается (OSError / UnicodeDecodeError), повреждён синтаксис JSON
+    (json.JSONDecodeError) или корневой элемент не является объектом, перед
+    сбросом на default_config() создаётся резервная копия повреждённого файла
+    (_backup_broken_config()), а в cfg["_load_warning"] записывается понятное
+    русское сообщение с причиной ошибки и именем сохранённой резервной копии.
+    При некорректных размерах сетки (rows/cols вне 2..5) или неизвестной теме
+    в cfg["_load_warning"] фиксируется краткая диагностическая заметка, если
+    ранее предупреждения не было. Служебный ключ "_load_warning" сохраняется
+    только в памяти и НИКОГДА не записывается на диск в save_config().
+    """
     cfg_path = path or get_config_path()
     if not os.path.exists(cfg_path):
         cfg = default_config()
         save_config(cfg, cfg_path)
         return cfg
 
+    def _fallback_cfg(warning_text: str) -> Dict[str, Any]:
+        """Сбрасывает конфигурацию на значения по умолчанию с диагностикой."""
+        fallback = default_config()
+        fallback["_load_warning"] = warning_text
+        save_config(fallback, cfg_path)
+        return fallback
+
+    def _backup_suffix() -> str:
+        """Хвост сообщения о сохранении резервной копии повреждённого файла."""
+        backup = _backup_broken_config(cfg_path)
+        if backup:
+            return f"\nРезервная копия повреждённого файла сохранена: {os.path.basename(backup)}"
+        return "\nРезервную копию создать не удалось."
+
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
-        cfg = default_config()
-        save_config(cfg, cfg_path)
-        return cfg
+    except json.JSONDecodeError as exc:
+        return _fallback_cfg(
+            "Файл config.json повреждён: некорректный синтаксис JSON "
+            f"(строка {exc.lineno}, позиция {exc.colno}). "
+            "Конфигурация сброшена на значения по умолчанию."
+            + _backup_suffix()
+        )
+    except UnicodeDecodeError:
+        return _fallback_cfg(
+            "Файл config.json повреждён: неверная кодировка (ожидался UTF-8). "
+            "Конфигурация сброшена на значения по умолчанию."
+            + _backup_suffix()
+        )
+    except OSError as exc:
+        return _fallback_cfg(
+            f"Не удалось прочитать файл config.json:\n{exc} "
+            "Конфигурация сброшена на значения по умолчанию."
+            + _backup_suffix()
+        )
 
     if not isinstance(data, dict):
-        cfg = default_config()
-        save_config(cfg, cfg_path)
-        return cfg
+        return _fallback_cfg(
+            "Файл config.json повреждён: корневой элемент JSON не является "
+            "объектом. Конфигурация сброшена на значения по умолчанию."
+            + _backup_suffix()
+        )
 
     cfg = _normalize_config_data(data)
+
+    # Сборка 12.006: диагностические заметки о некорректных параметрах,
+    # если критического предупреждения (повреждение файла) ещё нет.
+    if "_load_warning" not in cfg:
+        notes: List[str] = []
+        raw_rows = data.get("rows", DEFAULT_ROWS)
+        raw_cols = data.get("cols", DEFAULT_COLS)
+        grid_invalid = (
+            isinstance(raw_rows, bool) or not isinstance(raw_rows, int)
+            or not (MIN_GRID <= raw_rows <= MAX_GRID)
+            or isinstance(raw_cols, bool) or not isinstance(raw_cols, int)
+            or not (MIN_GRID <= raw_cols <= MAX_GRID)
+        )
+        if grid_invalid:
+            notes.append(
+                f"Некорректный размер сетки в config.json (rows={raw_rows!r}, "
+                f"cols={raw_cols!r}); размер сброшен на "
+                f"{DEFAULT_ROWS}x{DEFAULT_COLS}."
+            )
+        raw_theme = data.get("theme", "windows")
+        if raw_theme not in THEMES:
+            notes.append(
+                f"Неизвестная тема оформления «{raw_theme}» в config.json; "
+                f"применена тема «{THEMES['windows']['title']}»."
+            )
+        if notes:
+            cfg["_load_warning"] = "\n".join(notes)
 
     if data.get("version") != APP_VERSION:
         save_config(cfg, cfg_path)
@@ -597,7 +694,14 @@ def _normalize_config_data(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any], path: Optional[str] = None) -> None:
-    """Атомарно сохраняет конфигурацию в config.json."""
+    """
+    Атомарно сохраняет конфигурацию в config.json.
+
+    Сборка 12.006: payload формируется только из явных ключей конфигурации,
+    поэтому служебные ключи, начинающиеся с "_" (в частности
+    "_load_warning" — диагностическое сообщение load_config()), НИКОГДА не
+    попадают в сохраняемый JSON-файл.
+    """
     cfg_path = path or get_config_path()
     tmp_path = cfg_path + ".tmp"
     payload = {
@@ -783,6 +887,64 @@ def is_slot_target_available(slot: Dict[str, Any]) -> bool:
         return True
 
 
+def is_unc_path(raw_path: str) -> bool:
+    """
+    Сборка 12.005: определяет сетевой UNC-путь (\\\\server\\share или
+    //server/share). Путь раскрывается через os.path.expandvars(),
+    очищается от внешних кавычек и пробелов перед проверкой.
+    """
+    path = os.path.expandvars(str(raw_path)).strip().strip('"').strip("'")
+    return path.startswith("\\\\") or path.startswith("//")
+
+
+def check_unc_path_available(raw_path: str, timeout: float = 1.5) -> Optional[bool]:
+    """
+    Сборка 12.005: неблокирующая проверка доступности сетевого UNC-пути.
+
+    os.path.exists(path) выполняется в отдельном daemon-потоке, результат
+    ожидается через threading.Event.wait(timeout) — это исключает зависание
+    интерфейса на 20–30 секунд при недоступном сетевом сервере.
+    Возвращает:
+        True  — путь доступен;
+        False — путь не найден или ошибка ОС (OSError);
+        None  — истёк таймаут ожидания (сеть не ответила).
+    """
+    path = os.path.expandvars(str(raw_path)).strip().strip('"').strip("'")
+    result: Dict[str, Any] = {}
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            result["exists"] = os.path.exists(path)
+        except OSError:
+            result["exists"] = False
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    if not done.wait(timeout):
+        return None
+    return bool(result.get("exists", False))
+
+
+def validate_launch_args(args: str) -> Tuple[bool, str]:
+    """
+    Сборка 12.005: проверяет корректность строки аргументов запуска.
+
+    Отсеивает незакрытые двойные кавычки и управляющие символы переноса
+    строки / нулевой байт, которые ломают командную строку оболочки Windows.
+    Возвращает (корректно, текст_ошибки_если_есть).
+    """
+    text = str(args or "")
+    if text.count('"') % 2 != 0:
+        return False, 'В аргументах запуска обнаружена незакрытая двойная кавычка (").'
+    for bad_char in ("\r", "\n", "\x00"):
+        if bad_char in text:
+            return False, "Аргументы запуска содержат недопустимые символы переноса строки."
+    return True, ""
+
+
 def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
     """
     Запускает действие назначенной кнопки.
@@ -927,10 +1089,37 @@ def _resolve_windows_shortcut(shortcut_path: str) -> Tuple[str, str, str]:
             ole32.CoUninitialize()
 
 
+def _windows_launch_error_message(code: int, target: str) -> str:
+    """
+    Сборка 12.005: понятные русские сообщения для кодов ошибок запуска
+    Windows (ShellExecuteW / CreateProcess).
+    """
+    if code == 2:
+        return f"Файл или команда не найдены:\n{target}"
+    if code == 3:
+        return f"Путь не найден:\n{target}"
+    if code == 5:
+        return "Отказано в доступе при запуске."
+    if code == 31:
+        return f"Не найдено приложение для открытия файла:\n{target}"
+    if code in (53, 67, 1231):
+        return (
+            "Сетевой путь или имя сетевого ресурса не найдены.\n"
+            f"Проверьте подключение к сети и адрес:\n{target}"
+        )
+    return f"Ошибка запуска Windows (код {code}):\n{target}"
+
+
 def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tuple[bool, str]:
     """Выполняет системную команду или локальный файл в Windows."""
     expanded_target = os.path.expandvars(target).strip()
     launch_args = str(args or "").strip()
+
+    # Сборка 12.005: не запускаем команду с некорректными аргументами —
+    # незакрытые кавычки или символы переноса строки ломают командную строку.
+    args_ok, err_msg = validate_launch_args(launch_args)
+    if not args_ok:
+        return False, err_msg
 
     # Апплеты .cpl надёжнее открывать через штатный диспетчер control.exe.
     # Передача .cpl непосредственно в ShellExecuteW на некоторых сборках
@@ -993,6 +1182,11 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
                 # штатный запрос UAC. ShellExecuteW запускает приложение отдельно
                 # от консоли LauncherPPK, поэтому его вывод не наследует её потоки.
                 if getattr(exc, "winerror", None) != 740:
+                    # Сборка 12.005: понятные сообщения для типичных кодов
+                    # CreateProcess (2, 3, 31, 53, 67, 1231).
+                    win_error = getattr(exc, "winerror", None)
+                    if win_error in (2, 3, 5, 31, 53, 67, 1231):
+                        return False, _windows_launch_error_message(win_error, expanded_target)
                     return False, f"Ошибка запуска программы:\n{exc}"
                 try:
                     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -1019,11 +1213,11 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
                     if last_error == 1223 or result_code == 1223:
                         # Пользователь отменил запрос UAC — это штатный отказ.
                         return True, ""
-                    if result_code == 2:
-                        return False, f"Файл или команда не найдены:\n{expanded_target}"
-                    if result_code == 5:
-                        return False, "Отказано в доступе при запуске."
-                    return False, f"Ошибка запуска Windows (код {result_code}):\n{expanded_target}"
+                    # Сборка 12.005: сетевые коды ошибок (53, 67, 1231)
+                    # диагностируем по last_error, остальное — по коду возврата.
+                    if last_error in (3, 53, 67, 1231):
+                        return False, _windows_launch_error_message(last_error, expanded_target)
+                    return False, _windows_launch_error_message(result_code, expanded_target)
                 except Exception as elevated_exc:
                     return False, f"Ошибка запуска программы с повышением прав:\n{elevated_exc}"
             except Exception as exc:
@@ -1059,11 +1253,11 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
                 if run_admin and (last_error == 1223 or result_code == 1223):
                     # Пользователь нажал «Нет» в запросе UAC — штатная отмена.
                     return True, ""
-                if result_code == 2:
-                    return False, f"Файл или команда не найдены:\n{expanded_target}"
-                if result_code == 5:
-                    return False, "Отказано в доступе при запуске."
-                return False, f"Ошибка запуска Windows (код {result_code}):\n{expanded_target}"
+                # Сборка 12.005: понятная диагностика кодов ShellExecuteW /
+                # CreateProcess (2, 3, 31, 53, 67, 1231).
+                if result_code > 32 and last_error in (3, 53, 67, 1231):
+                    return False, _windows_launch_error_message(last_error, expanded_target)
+                return False, _windows_launch_error_message(result_code, expanded_target)
             return True, ""
         except Exception as exc:
             return False, f"Ошибка выполнения:\n{exc}"
@@ -1547,21 +1741,37 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
-# Минимальная видимая часть окна, чтобы не потерять его за пределами экрана
+# Минимальная видимая часть окна (оставлено для обратной совместимости;
+# сборка 12.007: validate_window_position() больше эти пороги не использует —
+# позиция окна всегда прижимается к границам экрана целиком).
 MIN_VISIBLE_WIDTH = 60
 MIN_VISIBLE_HEIGHT = 40
+
+# Сборка 12.007: допуск на рамки окна при прижиме позиции к границам
+# виртуального экрана (заголовок/рамка окна могут выступать незначительно).
+WINDOW_FRAME_MARGIN = 8
 
 
 def validate_window_position(
     x: Optional[int], y: Optional[int], win_w: int, win_h: int
 ) -> Optional[Tuple[int, int]]:
     """
-    Проверяет, что координаты окна (x, y) хотя бы частично попадают
-    в границы виртуального экрана (минимум MIN_VISIBLE_WIDTH x MIN_VISIBLE_HEIGHT px).
+    Проверяет и корректирует координаты окна (x, y) при восстановлении
+    сохранённой позиции.
 
-    Возвращает (x, y) как Tuple[int, int] либо None, если координаты не заданы
-    или окно уехало за пределы (например, после отключения второго монитора) —
-    в этом случае вызывающий код должен открыть окно по центру основного экрана.
+    Сборка 12.007: окно при восстановлении позиции должно ЦЕЛИКОМ помещаться
+    в границы виртуального экрана [vx .. vx + vw] x [vy .. vy + vh]
+    (с небольшим допуском WINDOW_FRAME_MARGIN ~ 8 px на рамки окна). Если
+    правый или нижний край выходит за экран (например, после расширения
+    сетки при меньшем мониторе), координаты корректно прижимаются к
+    границам экрана (clamping):
+
+        x = max(vx, min(x, vx + vw - win_w))
+        y = max(vy, min(y, vy + vh - win_h))
+
+    Возвращает скорректированные (int(x), int(y)) либо None, если координаты
+    не заданы (window_x / window_y == None) — в этом случае вызывающий код
+    должен открыть окно по центру основного экрана.
     """
     if x is None or y is None:
         return None
@@ -1570,11 +1780,13 @@ def validate_window_position(
     vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
     vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
     vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
-    visible_w = min(x + win_w, vx + vw) - max(x, vx)
-    visible_h = min(y + win_h, vy + vh) - max(y, vy)
-    if visible_w < MIN_VISIBLE_WIDTH or visible_h < MIN_VISIBLE_HEIGHT:
-        return None
-    return (int(x), int(y))
+    # Прижим к правому краю: окно не выходит за vx + vw (с допуском на рамки).
+    # Если окно шире экрана, max_x оказывается левее vx — тогда используем vx.
+    max_x = max(vx, vx + vw - win_w + WINDOW_FRAME_MARGIN)
+    max_y = max(vy, vy + vh - win_h + WINDOW_FRAME_MARGIN)
+    clamped_x = max(vx - WINDOW_FRAME_MARGIN, min(x, max_x))
+    clamped_y = max(vy - WINDOW_FRAME_MARGIN, min(y, max_y))
+    return (int(clamped_x), int(clamped_y))
 
 
 # ==================== Системный трей Windows (чистый ctypes) ====================

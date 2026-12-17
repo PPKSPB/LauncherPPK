@@ -9,7 +9,7 @@ LauncherPPK v12 — главный модуль приложения (main_v12.p
 
 import sys
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,13 +33,15 @@ from core_v12 import (
     launch_slot,
     load_config,
     is_slot_target_available,
+    is_unc_path,
+    check_unc_path_available,
     make_empty_slot,
     resize_slots,
     save_config,
     set_windows_autostart,
     validate_window_position,
 )
-from dialogs_v12 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog
+from dialogs_v12 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
@@ -311,6 +313,11 @@ class LauncherApp:
         apply_window_icon(self.root)
 
         self.config: Dict[str, Any] = load_config()
+        # Сборка 12.006: диагностическое предупреждение load_config() (если
+        # config.json был повреждён или содержал некорректные параметры).
+        # Служебный ключ "_load_warning" удаляется из конфигурации и далее
+        # показывается пользователю отдельным диалогом.
+        self._pending_load_warning: Optional[str] = self.config.pop("_load_warning", None)
         self.icon_cache: Dict[str, tk.PhotoImage] = {}
         self.tiles: List[GridTile] = []
         # Шрифт-измеритель для расчёта ширины кнопок по текстам подписей
@@ -342,6 +349,17 @@ class LauncherApp:
                 self.root.iconify()
         else:
             self.root.deiconify()
+
+        # Сборка 12.006: показ диагностического предупреждения конфигурации
+        # после построения главного окна. Если приложение стартует сразу в
+        # трее (окно не показывается), предупреждение откладывается до
+        # первого разворачивания окна (_tray_restore).
+        if (
+            self._pending_load_warning
+            and not ("--minimized" in sys.argv[1:]
+                     and bool(self.config.get("minimize_to_tray", False)))
+        ):
+            self.root.after(150, self._show_load_warning_dialog)
 
         # Крестик закрытия и кнопка сворачивания окна
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
@@ -710,6 +728,14 @@ class LauncherApp:
         self.root.withdraw()
         self.tray.show()
 
+    def _show_load_warning_dialog(self) -> None:
+        """Сборка 12.006: показывает диагностическое предупреждение конфигурации."""
+        warning = self._pending_load_warning
+        if not warning:
+            return
+        self._pending_load_warning = None
+        show_warning_dialog(self.root, "Диагностика конфигурации", warning, THEMES[self.theme_key])
+
     def _tray_restore(self) -> None:
         """Восстановление окна из трея (вызывается в главном потоке Tkinter)."""
         self.root.deiconify()
@@ -718,6 +744,10 @@ class LauncherApp:
         self.root.focus_force()
         # Убираем иконку из трея, чтобы не дублировать окно на панели задач
         self.tray.hide()
+        # Сборка 12.006: отложенное предупреждение конфигурации показывается
+        # при первом разворачивании окна из трея
+        if self._pending_load_warning:
+            self.root.after(150, self._show_load_warning_dialog)
 
     def _quit_app(self) -> None:
         """Полный выход: сохранить позицию, уничтожить иконку трея, закрыть окно."""
@@ -754,9 +784,13 @@ class LauncherApp:
         if not ok:
             # Откат чекбокса: реестр не изменялся
             self.start_with_windows_var.set(not enabled)
-            messagebox.showerror(
-                APP_TITLE, err or "Не удалось изменить параметры автозапуска.",
-                parent=self.root,
+            # Сборка 12.007: темизированный диалог вместо системного messagebox
+            show_message_dialog(
+                self.root,
+                APP_TITLE,
+                err or "Не удалось изменить параметры автозапуска.",
+                THEMES[self.theme_key],
+                kind="warning",
             )
             return
         self.config["start_with_windows"] = enabled
@@ -779,9 +813,13 @@ class LauncherApp:
         ok, err = set_windows_autostart(True, minimized)
         if not ok:
             self.start_minimized_var.set(not minimized)
-            messagebox.showerror(
-                APP_TITLE, err or "Не удалось изменить параметры автозапуска.",
-                parent=self.root,
+            # Сборка 12.007: темизированный диалог вместо системного messagebox
+            show_message_dialog(
+                self.root,
+                APP_TITLE,
+                err or "Не удалось изменить параметры автозапуска.",
+                THEMES[self.theme_key],
+                kind="warning",
             )
             return
         self.config["start_minimized"] = minimized
@@ -849,15 +887,22 @@ class LauncherApp:
             return
         ok, err = export_config_to_file(target, self.config)
         if not ok:
-            messagebox.showerror(
-                APP_TITLE, err or "Не удалось экспортировать настройки.",
-                parent=self.root,
+            # Сборка 12.007: темизированный диалог вместо системного messagebox
+            show_message_dialog(
+                self.root,
+                APP_TITLE,
+                err or "Не удалось экспортировать настройки.",
+                THEMES[self.theme_key],
+                kind="warning",
             )
             return
-        messagebox.showinfo(
+        # Сборка 12.007: информационное окно в цветах текущей темы
+        show_message_dialog(
+            self.root,
             APP_TITLE,
             f"Настройки успешно экспортированы в файл:\n{target}",
-            parent=self.root,
+            THEMES[self.theme_key],
+            kind="info",
         )
 
     def _on_import_config(self) -> None:
@@ -875,9 +920,13 @@ class LauncherApp:
         imported_cfg, err = import_config_from_file(source)
         if imported_cfg is None:
             # Текущие настройки не изменяются
-            messagebox.showerror(
-                APP_TITLE, err or "Не удалось импортировать настройки.",
-                parent=self.root,
+            # Сборка 12.007: темизированный диалог вместо системного messagebox
+            show_message_dialog(
+                self.root,
+                APP_TITLE,
+                err or "Не удалось импортировать настройки.",
+                THEMES[self.theme_key],
+                kind="warning",
             )
             return
 
@@ -892,11 +941,14 @@ class LauncherApp:
         minimized = bool(self.config.get("start_minimized", False))
         ok, reg_err = set_windows_autostart(enabled, minimized)
         if not ok:
-            messagebox.showerror(
+            # Сборка 12.007: темизированный диалог вместо системного messagebox
+            show_message_dialog(
+                self.root,
                 APP_TITLE,
                 "Настройки импортированы, но не удалось обновить параметры автозапуска:\n"
                 + (reg_err or "неизвестная ошибка"),
-                parent=self.root,
+                THEMES[self.theme_key],
+                kind="warning",
             )
 
         # Обновление чекбоксов подменю «Windows» и состояния «Запускать свёрнутым»
@@ -914,10 +966,43 @@ class LauncherApp:
         self.theme_var.set(self.theme_key)
         self._rebuild_grid()
         self._apply_theme()
-        if (old_rows, old_cols) != (int(self.config["rows"]), int(self.config["cols"])):
-            self._apply_saved_position_or_center()
+
+        # Сборка 12.007: полный пересчёт геометрии окна после импорта.
+        # Сбрасываем зафиксированную геометрию, чтобы Tkinter пересчитал
+        # размер окна под импортированную сетку (иначе кнопки обрезались
+        # при импорте конфигурации с другим размером сетки).
+        grid_changed = (old_rows, old_cols) != (
+            int(self.config["rows"]), int(self.config["cols"])
+        )
+        self.root.wm_geometry("")
+        self.root.update_idletasks()
+
+        saved_pos_ok = (
+            grid_changed
+            and bool(self.config.get("remember_window_pos", False))
+            and self.config.get("window_x") is not None
+            and self.config.get("window_y") is not None
+        )
+        if saved_pos_ok:
+            # Применяем сохранённую позицию с учётом НОВОГО размера окна:
+            # validate_window_position() прижмёт координаты к границам экрана,
+            # если окно после расширения сетки вылезает за правый/нижний край.
+            win_w = self.root.winfo_reqwidth()
+            win_h = self.root.winfo_reqheight()
+            pos = validate_window_position(
+                self.config.get("window_x"),
+                self.config.get("window_y"),
+                win_w,
+                win_h,
+            )
+            if pos is not None:
+                x, y = pos
+                self.root.geometry(f"{win_w}x{win_h}+{x}+{y}")
+            else:
+                self._fit_window_to_grid()
         else:
-            # Размер сетки не менялся, но тексты кнопок могли измениться
+            # Размер сетки не менялся либо позиция не сохраняется —
+            # штатная подгонка окна под сетку
             self._fit_window_to_grid()
 
     def _on_about(self) -> None:
@@ -955,9 +1040,49 @@ class LauncherApp:
             self._refresh_tiles()
             return
 
+        # Сборка 12.005: сетевой UNC-путь — неблокирующая проверка доступности
+        # с тайм-аутом 1.5 сек; курсор "watch" показывает, что UI занят проверкой,
+        # при недоступном ресурсе предлагаем исправить назначение.
+        raw_target = str(slot.get("target", ""))
+        if slot.get("kind") == KIND_FILE and is_unc_path(raw_target):
+            self.root.config(cursor="watch")
+            self.root.update_idletasks()
+            status = check_unc_path_available(raw_target, timeout=1.5)
+            self.root.config(cursor="")
+            if status is False or status is None:
+                target = raw_target.strip().strip('"').strip("'")
+                if status is False:
+                    message = (
+                        f"Сетевой файл или папка не найдены по пути:\n{target}\n\n"
+                        "Открыть окно назначения кнопки для исправления?"
+                    )
+                else:
+                    message = (
+                        f"Сетевой ресурс не отвечает (превышено время ожидания):\n{target}\n\n"
+                        "Открыть окно назначения кнопки для исправления?"
+                    )
+                go_edit = ask_confirm_dialog(
+                    parent=self.root,
+                    title="Сетевой путь недоступен",
+                    message=message,
+                    confirm_text="Изменить",
+                    theme_key=self.theme_key,
+                )
+                if go_edit:
+                    self._open_assign_dialog(index, initial_slot=slot)
+                self._refresh_tiles()
+                return
+
         ok, err_msg = launch_slot(slot)
         if not ok and err_msg:
-            messagebox.showerror(APP_TITLE, err_msg, parent=self.root)
+            # Сборка 12.007: темизированный диалог вместо системного messagebox
+            show_message_dialog(
+                self.root,
+                APP_TITLE,
+                err_msg,
+                THEMES[self.theme_key],
+                kind="warning",
+            )
 
     def _on_tile_right_click(self, index: int, x_root: int, y_root: int) -> None:
         slots = self.config["slots"]

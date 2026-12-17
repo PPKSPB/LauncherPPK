@@ -39,6 +39,7 @@ from core_v12 import (
     make_service_slot,
     make_url_slot,
     normalize_url,
+    validate_launch_args,
 )
 
 # Специальные идентификаторы пунктов в выпадающем списке
@@ -886,7 +887,7 @@ class AssignDialog:
             # системных команд через shutil.which в is_slot_target_available)
             if not is_slot_target_available(make_file_slot(filepath)):
                 # Сборка 12.004: темизированное окно «Файл не найден» вместо
-                # системного messagebox.showwarning; Esc закрывает только его,
+                # системного окна предупреждения Tkinter; Esc закрывает только его,
                 # AssignDialog остаётся открытым
                 show_warning_dialog(
                     self.win,
@@ -897,6 +898,10 @@ class AssignDialog:
                     self.theme,
                 )
                 self.target_entry.focus_set()
+                return
+            # Сборка 12.005: аргументы запуска проверяем перед сохранением
+            args_ok, err_msg = self._validate_args_or_warn()
+            if not args_ok:
                 return
             self.result = make_file_slot(
                 filepath=filepath,
@@ -911,6 +916,10 @@ class AssignDialog:
             if self.selected_key in self.assigned_service_ids:
                 self.error_var.set("Эта служба уже назначена на другую кнопку.")
                 return
+            # Сборка 12.005: аргументы запуска проверяем перед сохранением
+            args_ok, err_msg = self._validate_args_or_warn()
+            if not args_ok:
+                return
             self.result = make_service_slot(
                 service_id=self.selected_key,
                 label=label_text or None,
@@ -921,6 +930,26 @@ class AssignDialog:
             return
 
         self.error_var.set("Выберите действие из списка.")
+
+    def _validate_args_or_warn(self) -> Tuple[bool, str]:
+        """
+        Сборка 12.005: проверяет строку аргументов запуска (validate_launch_args
+        из core_v12). При ошибке показывает темизированное окно «Некорректные
+        аргументы», возвращает фокус в поле аргументов и не даёт закрыть диалог.
+        Правила модальных окон сохраняются: Esc закрывает только окно
+        предупреждения, AssignDialog остаётся открытым.
+        """
+        raw_args = self.args_var.get().strip()
+        args_ok, err_msg = validate_launch_args(raw_args)
+        if not args_ok:
+            show_warning_dialog(
+                self.win,
+                "Некорректные аргументы",
+                err_msg,
+                self.theme,
+            )
+            self.args_entry.focus_set()
+        return args_ok, err_msg
 
     def _on_cancel(self) -> None:
         self.result = None
@@ -1035,23 +1064,35 @@ def ask_confirm_dialog(
     return answer["ok"]
 
 
-def show_warning_dialog(
+def show_message_dialog(
     parent: tk.Misc,
     title: str,
     message: str,
     theme: Dict[str, str],
+    kind: str = "warning",
 ) -> None:
     """
-    Темизированный информационный диалог-предупреждение с одной кнопкой «Закрыть».
+    Универсальный темизированный информационный диалог с одной кнопкой.
 
-    Полностью оформляется в цветах переданной темы («Стандартная Windows»,
-    «День», «Ночь») без системного tkinter.messagebox: фон окна — theme["bg"],
-    панель сообщения — theme["panel_bg"] в рамке theme["border"], кнопка —
-    акцентная theme["accent"]. Иконка приложения — через apply_window_icon,
-    окно центрируется над родительским (center_on_parent). Закрывается по
-    кнопке «Закрыть», клавишам Esc и Enter и крестику; после закрытия фокус
-    возвращается в родительское окно.
+    Сборка 12.007: обобщение show_warning_dialog() для замены ВСЕХ системных
+    системных диалогов Tkinter (showinfo / showerror / showwarning). Полностью
+    оформляется в цветах переданной темы («Стандартная Windows», «День»,
+    «Ночь»): фон окна — theme["bg"], панель сообщения — theme["panel_bg"]
+    в рамке theme["border"], кнопка — акцентная theme["accent"]. Иконка
+    приложения — через apply_window_icon, окно центрируется над родительским
+    (center_on_parent) и модально (grab_set()). Закрывается по кнопке
+    («Закрыть» при kind="warning" и «ОК» при kind="info"), клавишам Esc и
+    Enter и крестику; после закрытия фокус возвращается в родительское окно.
+
+    Аргументы:
+        parent — родительское окно;
+        title  — заголовок диалога;
+        message — текст сообщения (переносы строк сохраняются);
+        theme  — словарь темы оформления из core_v12.THEMES;
+        kind   — тип сообщения: "warning" (кнопка «Закрыть», по умолчанию)
+                 или "info" (кнопка «ОК»).
     """
+    btn_text = "ОК" if kind == "info" else "Закрыть"
     win = tk.Toplevel(parent)
     win.withdraw()
     win.title(title)
@@ -1090,7 +1131,7 @@ def show_warning_dialog(
 
     tk.Button(
         btn_bar,
-        text="Закрыть",
+        text=btn_text,
         font=FONT_UI_BOLD,
         fg=theme["accent_fg"],
         bg=theme["accent"],
@@ -1117,6 +1158,21 @@ def show_warning_dialog(
         parent.focus_set()
     except Exception:
         pass
+
+
+def show_warning_dialog(
+    parent: tk.Misc,
+    title: str,
+    message: str,
+    theme: Dict[str, str],
+) -> None:
+    """
+    Темизированный диалог-предупреждение с одной кнопкой «Закрыть».
+
+    Сборка 12.007: оставлен как алиас show_message_dialog(..., kind="warning")
+    для обратной совместимости с кодом, использующим старое имя функции.
+    """
+    show_message_dialog(parent, title, message, theme, kind="warning")
 
 
 def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
