@@ -8,6 +8,8 @@ config.json
 Old_versions/
 Prompt.txt
 SuperVisor_Prompt*.txt
+Cline_Prompt.txt
+Cline_report.txt
 bug_*.jpg
 bug_*.png
 .vs/
