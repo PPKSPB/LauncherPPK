@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v14 — модуль ядра (core_v14.py), сборка 14.002.
+LauncherPPK v14 — модуль ядра (core_v14.py), сборка 14.003.
 Содержит модели данных, 18 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -11,6 +11,10 @@ localization.json с восстановлением по умолчанию (res
 окна, автодополнение недостающих встроенных ключей в загруженном
 localization.json (_merge_missing_builtin_keys()), настраиваемые надписи
 контекстного меню системного трея (SystemTrayIcon.set_menu_labels()).
+Сборка 14.003: дополненные ключи диалога «Назначение кнопки»
+(dlg.assign.*), локализованные названия встроенных утилит Windows
+(service.*), локализованные подсказки UI_HINTS (hint.*) и хелперы
+get_ui_hint_texts() / get_service_name() с резервным русским словарём.
 """
 
 import ctypes
@@ -30,8 +34,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "14.002"
-APP_RELEASE_DATE = "19.12.2026"
+APP_VERSION = "14.003"
+APP_RELEASE_DATE = "20.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 APP_LICENSE = "Условия лицензии уточняются"
@@ -385,7 +389,10 @@ def make_service_slot(
         "kind": KIND_SERVICE,
         "service_id": svc["id"],
         "target": svc["cmd"],
-        "label": (label.strip() if isinstance(label, str) and label.strip() else svc["name"]),
+        # Сборка 14.003: при отсутствии пользовательского названия label
+        # сохраняется пустым — плитка отрисует локализованное имя утилиты
+        # (ключ service.*) на активном языке.
+        "label": (label.strip() if isinstance(label, str) and label.strip() else ""),
         "args": svc["args"] if args is None else str(args),
         "admin": bool(svc["admin"]) if admin is None else bool(admin),
     }
@@ -2748,6 +2755,9 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "dlg.assign.filetype_programs": "Программы и скрипты",
             "dlg.assign.filetype_all": "Все файлы",
             "dlg.assign.already_assigned": "{name} (уже назначено)",
+            "dlg.assign.placeholder": "Выберите службу, URL или файл...",
+            "dlg.assign.target_default": "Объект / Команда:",
+            "dlg.assign.file_plain": "Обзор (программа или файл)",
             # ---- Ошибки валидации и запуска ----
             "err.choose_action": "Выберите действие из списка.",
             "err.service_assigned": "Эта служба уже назначена на другую кнопку.",
@@ -2928,6 +2938,9 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "dlg.assign.filetype_programs": "Programs and scripts",
             "dlg.assign.filetype_all": "All files",
             "dlg.assign.already_assigned": "{name} (already assigned)",
+            "dlg.assign.placeholder": "Select a service, URL or file...",
+            "dlg.assign.target_default": "Target / Command:",
+            "dlg.assign.file_plain": "Browse (program or file)",
             # ---- Validation and launch errors ----
             "err.choose_action": "Choose an action from the list.",
             "err.service_assigned": "This service is already assigned to another button.",
@@ -3312,3 +3325,119 @@ class LocalizationManager:
             if isinstance(text, str):
                 return _apply_translation_format(text, kwargs)
         return key
+
+    def service_name(self, service_id: str) -> str:
+        """
+        Сборка 14.003: локализованное название встроенной системной утилиты.
+
+        Возвращает перевод ключа "service.<id>" на активном языке; при
+        неизвестном идентификаторе — имя службы из SERVICES как резерв.
+        """
+        text = self.tr(f"service.{service_id}")
+        if text != f"service.{service_id}":
+            return text
+        svc = SERVICES_BY_ID.get(service_id)
+        return str(svc["name"]) if svc else service_id
+
+
+def get_service_name(service_id: str, localization: Optional[LocalizationManager] = None) -> str:
+    """
+    Сборка 14.003: имя встроенной системной утилиты на активном языке.
+
+    При localization=None используется встроенный эталонный словарь
+    BUILTIN_LOCALIZATIONS["ru"] (русскоязычный fallback), затем имя
+    службы из SERVICES — имя никогда не остаётся «сырым» ключом.
+    """
+    key = f"service.{service_id}"
+    if localization is not None:
+        text = localization.service_name(service_id)
+        if text != service_id:
+            return text
+    ru_strings = BUILTIN_LOCALIZATIONS[DEFAULT_LANGUAGE]["strings"]
+    text = ru_strings.get(key)
+    if isinstance(text, str):
+        return text
+    svc = SERVICES_BY_ID.get(service_id)
+    return str(svc["name"]) if svc else service_id
+
+
+# Встроенные варианты пометки «запуск от имени администратора»:
+# используются для отсечения таких суффиксов от сохранённого названия
+# службы перед сравнением со встроенным переводом (сборка 14.003).
+SERVICE_ADMIN_SUFFIXES: Tuple[str, ...] = ("[Адм.]", "[Admin]")
+
+
+def strip_service_admin_suffix(label: str) -> str:
+    """Отсекает хвостовую пометку «[Адм.]»/«[Admin]» от названия кнопки."""
+    text = str(label).strip()
+    for suffix in SERVICE_ADMIN_SUFFIXES:
+        if text.endswith(suffix):
+            text = text[: -len(suffix)].rstrip()
+            break
+    return text
+
+
+def is_default_service_label(service_id: str, label: str) -> bool:
+    """
+    Возвращает True, если название совпадает с одним из встроенных
+    вариантов системной утилиты Windows (перевод service.<id> на ru или
+    en либо имя службы из SERVICES). Пустое название тоже считается
+    «стандартным».
+
+    Используется, чтобы решить, показывать ли на плитке службы
+    автоперевод при смене языка, или сохранять пользовательское
+    произвольное имя (сборка 14.003).
+    """
+    text = strip_service_admin_suffix(label)
+    if not text:
+        return True
+    folded = text.casefold()
+    candidates = set()
+    key = f"service.{service_id}"
+    for lang_data in BUILTIN_LOCALIZATIONS.values():
+        value = (lang_data.get("strings") or {}).get(key)
+        if isinstance(value, str):
+            candidates.add(value.strip().casefold())
+    svc = SERVICES_BY_ID.get(service_id)
+    if svc:
+        candidates.add(str(svc["name"]).strip().casefold())
+    return folded in candidates
+
+
+# Порядок ключей подсказок, строго соответствующий позициям в UI_HINTS.
+# Сборка 14.003: основной источник подсказок бегущей строки — ключи "hint.*".
+UI_HINT_KEYS: Tuple[str, ...] = (
+    "hint.drag",
+    "hint.context",
+    "hint.grid",
+    "hint.themes",
+    "hint.export",
+    "hint.import",
+    "hint.esc",
+)
+
+
+def get_ui_hint_texts(localization: Optional[LocalizationManager] = None) -> Tuple[str, ...]:
+    """
+    Сборка 14.003: локализованные подсказки для бегущей строки UI_HINTS.
+
+    Для каждого ключа UI_HINT_KEYS берётся перевод на активном языке
+    (при localization=None — эталонный словарь ru). Если ключа нет —
+    используется исходный текст из UI_HINTS по той же позиции.
+    """
+    hints: List[str] = []
+    for idx, key in enumerate(UI_HINT_KEYS):
+        text: Optional[str] = None
+        if localization is not None:
+            translated = localization.tr(key)
+            if translated != key:
+                text = translated
+        if text is None:
+            ru_strings = BUILTIN_LOCALIZATIONS[DEFAULT_LANGUAGE]["strings"]
+            candidate = ru_strings.get(key)
+            if isinstance(candidate, str):
+                text = candidate
+        if text is None and idx < len(UI_HINTS):
+            text = UI_HINTS[idx]
+        hints.append(text if text is not None else key)
+    return tuple(hints)

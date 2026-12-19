@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v14 — главный модуль приложения (main_v14.py), сборка 14.001.
+LauncherPPK v14 — главный модуль приложения (main_v14.py), сборка 14.003.
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
@@ -18,6 +18,10 @@ LauncherPPK v14 — главный модуль приложения (main_v14.p
 кнопка меню «Настройки ▾» (Settings ▾), подменю «Язык» с мгновенным
 переключением языка без перезапуска, локализованные меню, плитки,
 контекстное меню, трей и уведомления (main.tr()).
+Сборка 14.003: перевод всех модальных диалогов (dialogs_v14) на
+систему локализации, локализованные подсказки бегущей строки
+(get_ui_hint_texts) и локализованные названия 18 встроенных системных
+утилит Windows на плитках сетки.
 """
 
 import random
@@ -51,10 +55,13 @@ from core_v14 import (
     close_activate_event,
     create_activate_event,
     get_assigned_service_ids,
+    get_service_name,
     get_slot_icon_key,
+    get_ui_hint_texts,
     import_config_from_file,
     launch_slot,
     load_config,
+    is_default_service_label,
     is_slot_target_available,
     is_unc_path,
     check_unc_path_available,
@@ -112,6 +119,8 @@ def _raw_slot_label(slot: Dict[str, Any], loc: Optional[Any] = None) -> str:
     Сборка 14.002: при передаче менеджера локализации loc подписи «Назначить»,
     «Без названия» и пометка «[Адм.]» переводятся через tr(); при loc=None
     используются русские значения по умолчанию (резервные пути отрисовки).
+    Сборка 14.003: для слота встроенной службы без пользовательского названия
+    отображается локализованное имя системной утилиты (ключ service.*).
     """
     def _t(key: str, fallback: str) -> str:
         if loc is None:
@@ -121,7 +130,23 @@ def _raw_slot_label(slot: Dict[str, Any], loc: Optional[Any] = None) -> str:
 
     if not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY:
         return _t("tile.assign", "Назначить")
-    raw_label = str(slot.get("label", "")).strip() or _t("tile.no_name", "Без названия")
+    raw_label = str(slot.get("label", "")).strip()
+    # Сборка 14.003: для слота встроенной службы, если сохранённое название
+    # пусто или совпадает с одним из встроенных переводов утилиты (service.*
+    # на ru/en, с отсечённым суффиксом «[Адм.]»/«[Admin]»), плитка
+    # отрисовывается локализованным именем на активном языке; произвольное
+    # пользовательское название сохраняется без изменений.
+    if (
+        slot.get("kind") == "service"
+        and str(slot.get("service_id", ""))
+        and (
+            not raw_label
+            or is_default_service_label(str(slot["service_id"]), raw_label)
+        )
+    ):
+        raw_label = get_service_name(str(slot["service_id"]), loc)
+    elif not raw_label:
+        raw_label = _t("tile.no_name", "Без названия")
     if slot.get("admin"):
         raw_label = f"{raw_label} {_t('tile.admin_suffix', '[Адм.]')}"
     return raw_label
@@ -282,6 +307,7 @@ class GridTile:
         icon_img: tk.PhotoImage,
         layout: Optional[Dict[str, Any]] = None,
         unavailable: bool = False,
+        localization: Optional[Any] = None,
     ) -> None:
         """
         Обновляет внешний вид плитки под текущий слот и тему.
@@ -316,7 +342,9 @@ class GridTile:
             self.text_lbl.configure(wraplength=int(layout.get("text_avail", BUTTON_WIDTH)))
         else:
             # Резервный вариант без расчёта макета сетки
-            display_text = self._truncate_label(_raw_slot_label(slot))
+            # (сборка 14.003: передаётся менеджер локализации для
+            # локализованных имён встроенных служб)
+            display_text = self._truncate_label(_raw_slot_label(slot, localization))
 
         self.border_frame.configure(bg=theme["border"])
         self.icon_lbl.configure(image=self._icon_ref, bg=self._bg_normal)
@@ -696,12 +724,24 @@ class LauncherApp:
         бегущей строки подсказок автоматически масштабируется
         (pack fill="x", expand=True), поэтому текст подсказок не наезжает
         на кнопку меню ни на одном языке.
+        Сборка 14.003: сбрасывается индекс последней подсказки и при
+        активном тексте мгновенно показывается подсказка нового языка —
+        ширина текста и стартовый отступ пересчитываются под новый текст.
         """
         self.options_btn.configure(text=f"{self.tr('menu.settings')} ▾")
         self._build_options_menu()
         # Темизация заново перестроенных подменю + перерисовка плиток
         self._apply_theme()
         self.tray.set_menu_labels(self.tr("tray.open"), self.tr("tray.exit"))
+        # Сборка 14.003: мгновенное переключение бегущей строки подсказок
+        self._hint_last_index = -1
+        if self._hint_item is not None:
+            self._clear_hint_text()
+            if self._hint_scroll_id is not None:
+                self.root.after_cancel(self._hint_scroll_id)
+                self._hint_scroll_id = None
+            if self._hints_visible():
+                self._show_next_hint()
         if refit_window:
             self._fit_window_to_grid()
 
@@ -891,7 +931,8 @@ class LauncherApp:
                 "text_avail": metrics["text_avail"],
                 "text": texts[idx] if idx < len(texts) else "",
             }
-            tile.render(slot, t, icon_img, layout, unavailable=unavailable)
+            tile.render(slot, t, icon_img, layout, unavailable=unavailable,
+                        localization=self.localization)
 
     def _center_main_window(self) -> None:
         self.root.update_idletasks()
@@ -976,7 +1017,11 @@ class LauncherApp:
             return
         self._pending_load_warning = None
         show_warning_dialog(
-            self.root, self.tr("cfg.diag.title"), warning, THEMES[self.theme_key]
+            self.root,
+            self.tr("cfg.diag.title"),
+            warning,
+            THEMES[self.theme_key],
+            localization=self.localization,
         )
 
     def _tray_restore(self) -> None:
@@ -1145,6 +1190,10 @@ class LauncherApp:
         """Выбирает случайную подсказку и запускает плавный проезд справа налево.
 
         Индекс подсказки не совпадает с только что показанной.
+        Сборка 14.003: подсказки берутся из локализованного списка
+        get_ui_hint_texts(self.localization) — при смене языка бегущая
+        строка сразу переключается на подсказки выбранного языка, а
+        ширина текста и стартовый отступ пересчитываются под новый текст.
         """
         # Багозащита: отменяем все активные таймеры подсказок и очищаем холст,
         # чтобы на нём физически не могло остаться замершего старого текста
@@ -1158,12 +1207,14 @@ class LauncherApp:
         self.hint_canvas.delete("all")
         self._hint_item = None
 
-        if not self._hints_visible() or not UI_HINTS:
+        # Сборка 14.003: локализованные подсказки на активном языке
+        hints = get_ui_hint_texts(self.localization)
+        if not self._hints_visible() or not hints:
             return
-        candidates = [i for i in range(len(UI_HINTS)) if i != self._hint_last_index]
+        candidates = [i for i in range(len(hints)) if i != self._hint_last_index]
         idx = random.choice(candidates)
         self._hint_last_index = idx
-        text = UI_HINTS[idx]
+        text = hints[idx]
         t = self.theme
         area_w = self.hint_canvas.winfo_width()
         if area_w <= 1:
@@ -1251,6 +1302,7 @@ class LauncherApp:
                 err or self.tr("msg.autostart_failed"),
                 THEMES[self.theme_key],
                 kind="warning",
+                localization=self.localization,
             )
             return
         self.config["start_with_windows"] = enabled
@@ -1280,6 +1332,7 @@ class LauncherApp:
                 err or self.tr("msg.autostart_failed"),
                 THEMES[self.theme_key],
                 kind="warning",
+                localization=self.localization,
             )
             return
         self.config["start_minimized"] = minimized
@@ -1310,6 +1363,7 @@ class LauncherApp:
                 message=self.tr("grid.shrink.msg", rows=new_rows, cols=new_cols),
                 confirm_text=self.tr("grid.shrink.confirm"),
                 theme_key=self.theme_key,
+                localization=self.localization,
             )
             if not ok:
                 self.grid_var.set(f"{old_rows}x{old_cols}")
@@ -1350,6 +1404,7 @@ class LauncherApp:
                 err or self.tr("dlg.export.failed"),
                 THEMES[self.theme_key],
                 kind="warning",
+                localization=self.localization,
             )
             return
         # Сборка 12.007: информационное окно в цветах текущей темы
@@ -1359,6 +1414,7 @@ class LauncherApp:
             self.tr("dlg.export.success", path=target),
             THEMES[self.theme_key],
             kind="info",
+            localization=self.localization,
         )
 
     def _on_import_config(self) -> None:
@@ -1383,6 +1439,7 @@ class LauncherApp:
                 err or self.tr("dlg.import.failed"),
                 THEMES[self.theme_key],
                 kind="warning",
+                localization=self.localization,
             )
             return
 
@@ -1405,6 +1462,7 @@ class LauncherApp:
                         details=reg_err or self.tr("msg.unknown_error")),
                 THEMES[self.theme_key],
                 kind="warning",
+                localization=self.localization,
             )
 
         # Обновление чекбоксов подменю «Windows» и состояния «Запускать свёрнутым»
@@ -1474,7 +1532,7 @@ class LauncherApp:
 
     def _on_about(self) -> None:
         """Открывает модальное окно «О программе»."""
-        show_about_dialog(self.root, self.theme_key)
+        show_about_dialog(self.root, self.theme_key, localization=self.localization)
 
     def _on_tile_left_click(self, index: int) -> None:
         slots = self.config["slots"]
@@ -1496,6 +1554,7 @@ class LauncherApp:
                 message=self.tr("dlg.path_unavailable.msg", path=target),
                 confirm_text=self.tr("dlg.edit"),
                 theme_key=self.theme_key,
+                localization=self.localization,
             )
             if go_edit:
                 self._open_assign_dialog(index, initial_slot=slot)
@@ -1525,6 +1584,7 @@ class LauncherApp:
                     message=message,
                     confirm_text=self.tr("dlg.edit"),
                     theme_key=self.theme_key,
+                    localization=self.localization,
                 )
                 if go_edit:
                     self._open_assign_dialog(index, initial_slot=slot)
@@ -1540,6 +1600,7 @@ class LauncherApp:
                 err_msg,
                 THEMES[self.theme_key],
                 kind="warning",
+                localization=self.localization,
             )
 
     # ==================== Перетаскивание кнопок (Drag-and-Drop), сборка 13.003 ====================
@@ -1600,7 +1661,8 @@ class LauncherApp:
         icon_img = self._get_icon(get_slot_icon_key(slot), t["fg"])
         icon_lbl = tk.Label(inner, image=icon_img, bg=t["popup_bg"], bd=0)
         icon_lbl.pack(side="left", padx=(8, 6), pady=4)
-        label = _raw_slot_label(slot)
+        # Сборка 14.003: локализованное имя службы на активном языке
+        label = _raw_slot_label(slot, self.localization)
         text_lbl = tk.Label(
             inner,
             text=_ellipsize_text(label, self._label_font, 160),
@@ -1748,6 +1810,7 @@ class LauncherApp:
             theme_key=self.theme_key,
             assigned_service_ids=assigned,
             initial_slot=initial_slot,
+            localization=self.localization,
         )
         if dlg.result is not None:
             self.config["slots"][index] = dlg.result
@@ -1757,9 +1820,10 @@ class LauncherApp:
 
     def _confirm_reset_slot(self, index: int) -> None:
         slot = self.config["slots"][index]
-        title_name = (
-            str(slot.get("label", "")).strip()
-            or self.tr("dlg.reset.default_name")
+        # Сборка 14.003: локализованное имя кнопки на активном языке
+        # (для встроенных служб — перевод ключом service.*), а не сырой label.
+        title_name = _raw_slot_label(slot, self.localization) or self.tr(
+            "dlg.reset.default_name"
         )
         ok = ask_confirm_dialog(
             parent=self.root,
@@ -1767,6 +1831,7 @@ class LauncherApp:
             message=self.tr("dlg.reset.msg", name=title_name),
             confirm_text=self.tr("dlg.reset.confirm"),
             theme_key=self.theme_key,
+            localization=self.localization,
         )
         if ok:
             self.config["slots"][index] = make_empty_slot()

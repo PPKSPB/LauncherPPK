@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v14 — модуль диалоговых окон (dialogs_v14.py), сборка 14.001.
+LauncherPPK v14 — модуль диалоговых окон (dialogs_v14.py), сборка 14.003.
 Содержит:
 - модальные диалоги с кнопкой «Отмена» строго крайней справа;
 - кастомный выпадающий список выбора действия с защитой от координат (0, 0),
@@ -9,6 +9,10 @@ LauncherPPK v14 — модуль диалоговых окон (dialogs_v14.py),
   Обзор файла, редактируемое название кнопки, аргументы запуска,
   запуск от имени администратора);
 - диалоги «Сброс назначения» и «Уменьшение сетки».
+Сборка 14.003: все модальные диалоги переведены на систему локализации —
+тексты берутся через активный LocalizationManager (параметр localization)
+с безопасным fallback на эталонную русскую локализацию, когда менеджер
+не передан; названия встроенных утилит локализованы (ключи service.*).
 """
 
 import os
@@ -24,10 +28,13 @@ from core_v14 import (
     APP_RELEASE_DATE,
     APP_SITE,
     APP_VERSION,
+    BUILTIN_LOCALIZATIONS,
     BUTTON_LABEL_WARN_LEN,
+    DEFAULT_LANGUAGE,
     KIND_FILE,
     KIND_SERVICE,
     KIND_URL,
+    LocalizationManager,
     MAX_BUTTON_LABEL_LEN,
     SERVICES,
     SERVICES_BY_ID,
@@ -35,6 +42,8 @@ from core_v14 import (
     derive_file_label,
     derive_url_label,
     get_app_icon_path,
+    get_service_name,
+    is_default_service_label,
     is_slot_target_available,
     make_file_slot,
     make_service_slot,
@@ -53,6 +62,29 @@ FONT_UI_BOLD = ("Segoe UI", 9, "bold")
 # Цвет предупреждающего счётчика символов и подсказки при длинном
 # названии кнопки (тёмно-оранжевый/янтарный, читаем во всех трёх темах)
 LABEL_WARN_FG = "#C2410C"
+
+
+def _make_tr(localization: Optional[LocalizationManager]) -> Callable[[str, str], str]:
+    """
+    Сборка 14.003: возвращает безопасную функцию перевода tr(key, fallback).
+
+    При переданном LocalizationManager переводится через tr() с fallback-
+    цепочкой «активный язык → en → ru → сам ключ»; если ключ отсутствует
+    (tr вернул сам ключ), используется русское значение по умолчанию.
+    При localization=None всегда возвращается русское значение по умолчанию
+    (эталонная локализация ru) — диалоги корректны без менеджера.
+    """
+    if localization is None:
+        return lambda key, fallback: fallback
+    ru_strings = BUILTIN_LOCALIZATIONS[DEFAULT_LANGUAGE]["strings"]
+
+    def tr(key: str, fallback: str) -> str:
+        text = localization.tr(key)
+        if text != key:
+            return text
+        return str(ru_strings.get(key, fallback))
+
+    return tr
 
 
 def apply_window_icon(window: tk.Misc) -> None:
@@ -305,12 +337,19 @@ class AssignDialog:
         theme_key: str,
         assigned_service_ids: Set[str],
         initial_slot: Optional[Dict[str, Any]] = None,
+        localization: Optional[LocalizationManager] = None,
     ) -> None:
         self.parent = parent
         self.theme = THEMES.get(theme_key, THEMES["windows"])
         self.assigned_service_ids = assigned_service_ids
         self.result: Optional[Dict[str, Any]] = None
         self.dropdown: Optional[CustomDropdownPopup] = None
+        # Сборка 14.003: функция перевода диалога на активный язык
+        # (при localization=None — эталонная русская локализация)
+        self._tr = _make_tr(localization)
+        # Сохранённый менеджер локализации — для локализованных названий
+        # встроенных утилит (get_service_name) в выпадающем списке
+        self._localization = localization
 
         self.selected_key: str = ""
         self._label_manually_edited: bool = False
@@ -318,7 +357,7 @@ class AssignDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.withdraw()
-        self.win.title("Назначение кнопки")
+        self.win.title(self._tr("dlg.assign.title", "Назначение кнопки"))
         self.win.resizable(False, False)
         self.win.transient(parent)
         self.win.configure(bg=self.theme["bg"], padx=14, pady=12)
@@ -345,7 +384,7 @@ class AssignDialog:
         # 1. Выбор типа / службы
         tk.Label(
             self.win,
-            text="Действие или системная служба:",
+            text=self._tr("dlg.assign.service_caption", "Действие или системная служба:"),
             font=FONT_UI_BOLD,
             fg=t["fg"],
             bg=t["bg"],
@@ -367,7 +406,9 @@ class AssignDialog:
         )
         self.selector_inner.pack(fill="x")
 
-        self.selector_var = tk.StringVar(value="Выберите службу, URL или файл...")
+        self.selector_var = tk.StringVar(
+            value=self._tr("dlg.assign.placeholder", "Выберите службу, URL или файл...")
+        )
         self.selector_lbl = tk.Label(
             self.selector_inner,
             textvariable=self.selector_var,
@@ -398,7 +439,9 @@ class AssignDialog:
             w.bind("<Button-1>", self._toggle_dropdown)
 
         # 2. Объект / Путь / URL
-        self.target_caption_var = tk.StringVar(value="Объект / Команда:")
+        self.target_caption_var = tk.StringVar(
+            value=self._tr("dlg.assign.target_default", "Объект / Команда:")
+        )
         tk.Label(
             self.win,
             textvariable=self.target_caption_var,
@@ -430,7 +473,7 @@ class AssignDialog:
 
         self.browse_btn = tk.Button(
             target_row,
-            text="Обзор...",
+            text=self._tr("dlg.assign.browse", "Обзор..."),
             font=FONT_UI,
             fg=t["fg"],
             bg=t["btn_bg"],
@@ -449,7 +492,7 @@ class AssignDialog:
 
         tk.Label(
             label_header,
-            text="Название кнопки:",
+            text=self._tr("dlg.assign.label_caption", "Название кнопки:"),
             font=FONT_UI,
             fg=t["fg"],
             bg=t["bg"],
@@ -505,7 +548,7 @@ class AssignDialog:
         # 4. Аргументы запуска
         tk.Label(
             self.win,
-            text="Аргументы запуска (необязательно):",
+            text=self._tr("dlg.assign.args_caption", "Аргументы запуска (необязательно):"),
             font=FONT_UI,
             fg=t["fg"],
             bg=t["bg"],
@@ -531,7 +574,7 @@ class AssignDialog:
         self.admin_var = tk.BooleanVar(value=False)
         self.admin_chk = tk.Checkbutton(
             self.win,
-            text="Запуск от имени администратора",
+            text=self._tr("dlg.assign.run_admin", "Запуск от имени администратора"),
             variable=self.admin_var,
             font=FONT_UI,
             fg=t["fg"],
@@ -562,7 +605,7 @@ class AssignDialog:
 
         self.cancel_btn = tk.Button(
             btn_bar,
-            text="Отмена",
+            text=self._tr("dlg.assign.cancel", "Отмена"),
             font=FONT_UI,
             fg=t["fg"],
             bg=t["btn_bg"],
@@ -577,7 +620,7 @@ class AssignDialog:
 
         self.ok_btn = tk.Button(
             btn_bar,
-            text="Сохранить",
+            text=self._tr("dlg.assign.save", "Сохранить"),
             font=FONT_UI_BOLD,
             fg=t["accent_fg"],
             bg=t["accent"],
@@ -607,7 +650,7 @@ class AssignDialog:
             items.append(
                 {
                     "key": svc["id"],
-                    "text": svc["name"],
+                    "text": get_service_name(svc["id"], self._localization),
                     "disabled": False,
                     "sep_before": False,
                 }
@@ -617,7 +660,7 @@ class AssignDialog:
         items.append(
             {
                 "key": CHOICE_URL,
-                "text": "URL (веб-ссылка)...",
+                "text": self._tr("dlg.assign.url_item", "URL (веб-ссылка)..."),
                 "disabled": False,
                 "sep_before": True,
             }
@@ -625,7 +668,7 @@ class AssignDialog:
         items.append(
             {
                 "key": CHOICE_FILE,
-                "text": "Обзор (программа или файл)...",
+                "text": self._tr("dlg.assign.file_item", "Обзор (программа или файл)..."),
                 "disabled": False,
                 "sep_before": False,
             }
@@ -637,7 +680,10 @@ class AssignDialog:
             items.append(
                 {
                     "key": svc["id"],
-                    "text": svc["name"] + " (уже назначено)",
+                    "text": self._tr(
+                        "dlg.assign.already_assigned",
+                        svc["name"] + " (уже назначено)",
+                    ).replace("{name}", get_service_name(svc["id"], self._localization)),
                     "disabled": True,
                     "sep_before": index == 0,
                 }
@@ -651,11 +697,20 @@ class AssignDialog:
                 sid = slot["service_id"]
                 self._apply_choice(sid, preserve_existing=True)
                 self._updating_fields = True
-                self.label_var.set(slot.get("label", SERVICES_BY_ID[sid]["name"]))
+                # Сборка 14.003: если сохранённое название пусто или совпадает
+                # с одним из встроенных переводов утилиты, поле показывает
+                # локализованное имя на активном языке, а флаг ручного
+                # редактирования не устанавливается — при сохранении такое
+                # имя не блокирует автоматический перевод.
+                saved_label = str(slot.get("label", "")).strip()
+                default_label = not saved_label or is_default_service_label(sid, saved_label)
+                if default_label:
+                    saved_label = get_service_name(sid, self._localization)
+                self.label_var.set(saved_label)
                 self.args_var.set(slot.get("args", ""))
                 self.admin_var.set(bool(slot.get("admin", False)))
                 self._updating_fields = False
-                self._label_manually_edited = True
+                self._label_manually_edited = not default_label
                 return
             if kind == KIND_URL:
                 self._apply_choice(CHOICE_URL, preserve_existing=True)
@@ -720,8 +775,10 @@ class AssignDialog:
         self._updating_fields = True
 
         if key == CHOICE_URL:
-            self.selector_var.set("URL (веб-ссылка)")
-            self.target_caption_var.set("Адрес веб-сайта (URL):")
+            self.selector_var.set(self._tr("dlg.assign.url", "URL (веб-ссылка)"))
+            self.target_caption_var.set(
+                self._tr("dlg.assign.url_caption", "Адрес веб-сайта (URL):")
+            )
             self.target_entry.configure(state="normal")
             self.browse_btn.configure(state="disabled")
             self.args_entry.configure(state="disabled")
@@ -738,8 +795,12 @@ class AssignDialog:
             return
 
         if key == CHOICE_FILE:
-            self.selector_var.set("Обзор (программа или файл)")
-            self.target_caption_var.set("Путь к программе или файлу:")
+            self.selector_var.set(
+                self._tr("dlg.assign.file_plain", "Обзор (программа или файл)")
+            )
+            self.target_caption_var.set(
+                self._tr("dlg.assign.file_caption", "Путь к программе или файлу:")
+            )
             self.target_entry.configure(state="normal")
             self.browse_btn.configure(state="normal")
             self.args_entry.configure(state="normal")
@@ -755,8 +816,10 @@ class AssignDialog:
 
         svc = SERVICES_BY_ID.get(key)
         if svc:
-            self.selector_var.set(svc["name"])
-            self.target_caption_var.set("Системная команда Windows:")
+            self.selector_var.set(get_service_name(key, self._localization))
+            self.target_caption_var.set(
+                self._tr("dlg.assign.service_cmd_caption", "Системная команда Windows:")
+            )
             self.target_entry.configure(state="normal")
             self.target_var.set(svc["cmd"])
             self.target_entry.configure(state="disabled")
@@ -764,7 +827,7 @@ class AssignDialog:
             self.args_entry.configure(state="normal")
             self.admin_chk.configure(state="normal")
             if not preserve_existing:
-                self.label_var.set(svc["name"])
+                self.label_var.set(get_service_name(key, self._localization))
                 self.args_var.set(svc["args"])
                 self.admin_var.set(bool(svc["admin"]))
                 self._label_manually_edited = False
@@ -774,10 +837,13 @@ class AssignDialog:
     def _on_browse_file(self) -> None:
         chosen = filedialog.askopenfilename(
             parent=self.win,
-            title="Выберите программу или файл",
+            title=self._tr("dlg.assign.file_dialog_title", "Выберите программу или файл"),
             filetypes=[
-                ("Программы и скрипты", "*.exe;*.bat;*.cmd;*.msc;*.lnk;*.ps1"),
-                ("Все файлы", "*.*"),
+                (
+                    self._tr("dlg.assign.filetype_programs", "Программы и скрипты"),
+                    "*.exe;*.bat;*.cmd;*.msc;*.lnk;*.ps1",
+                ),
+                (self._tr("dlg.assign.filetype_all", "Все файлы"), "*.*"),
             ],
         )
         if chosen:
@@ -842,7 +908,7 @@ class AssignDialog:
         if length > BUTTON_LABEL_WARN_LEN:
             self.label_counter_lbl.configure(fg=LABEL_WARN_FG)
             self.label_warn_var.set(
-                "Длинное название будет сокращено на кнопке"
+                self._tr("dlg.label_warn", "Длинное название будет сокращено на кнопке")
             )
         else:
             self.label_counter_lbl.configure(fg=self.theme["fg_muted"])
@@ -869,7 +935,9 @@ class AssignDialog:
         if self.selected_key == CHOICE_URL:
             raw_url = self.target_var.get().strip()
             if not raw_url or raw_url in ("http://", "https://"):
-                self.error_var.set("Укажите адрес веб-сайта (URL).")
+                self.error_var.set(
+                    self._tr("err.url_required", "Укажите адрес веб-сайта (URL).")
+                )
                 self.target_entry.focus_set()
                 return
             url = normalize_url(raw_url)
@@ -880,7 +948,12 @@ class AssignDialog:
         if self.selected_key == CHOICE_FILE:
             filepath = self.target_var.get().strip().strip('"')
             if not filepath:
-                self.error_var.set("Выберите программу или файл через «Обзор...».")
+                self.error_var.set(
+                    self._tr(
+                        "err.file_required",
+                        "Выберите программу или файл через «Обзор...».",
+                    )
+                )
                 self.target_entry.focus_set()
                 return
             # Сборка 12.003: не сохраняем заведомо нерабочее назначение —
@@ -889,13 +962,25 @@ class AssignDialog:
             if not is_slot_target_available(make_file_slot(filepath)):
                 # Сборка 12.004: темизированное окно «Файл не найден» вместо
                 # системного окна предупреждения Tkinter; Esc закрывает только его,
-                # AssignDialog остаётся открытым
-                show_warning_dialog(
-                    self.win,
-                    "Файл не найден",
+                # AssignDialog остаётся открытым.
+                # Сборка 14.003: текст берётся из локализации (плейсхолдер
+                # "{path}" подставляется через .format); русская резервная
+                # копия использует позиционный плейсхолдер {0}.
+                file_not_found_title = self._tr("dlg.file_not_found.title", "Файл не найден")
+                file_not_found_tpl = self._tr(
+                    "dlg.file_not_found.msg",
                     "Указанный файл или программа не найдены:\n{0}\n\n"
                     "Выберите существующий файл через кнопку «Обзор…» или "
-                    "исправьте путь.".format(filepath),
+                    "исправьте путь.",
+                )
+                try:
+                    file_not_found_msg = file_not_found_tpl.format(filepath)
+                except (KeyError, IndexError):
+                    file_not_found_msg = file_not_found_tpl
+                show_warning_dialog(
+                    self.win,
+                    file_not_found_title,
+                    file_not_found_msg,
                     self.theme,
                 )
                 self.target_entry.focus_set()
@@ -915,22 +1000,37 @@ class AssignDialog:
 
         if self.selected_key in SERVICES_BY_ID:
             if self.selected_key in self.assigned_service_ids:
-                self.error_var.set("Эта служба уже назначена на другую кнопку.")
+                self.error_var.set(
+                    self._tr(
+                        "err.service_assigned",
+                        "Эта служба уже назначена на другую кнопку.",
+                    )
+                )
                 return
             # Сборка 12.005: аргументы запуска проверяем перед сохранением
             args_ok, err_msg = self._validate_args_or_warn()
             if not args_ok:
                 return
+            # Сборка 14.003: если название кнопки совпадает с одним из
+            # встроенных переводов утилиты (service.* на ru/en), label не
+            # сохраняем — плитка всегда показывает локализованное имя на
+            # активном языке; произвольное имя пользователя сохраняется
+            # как кастомное и переводом не перезаписывается.
+            svc_label = label_text or None
+            if label_text and is_default_service_label(self.selected_key, label_text):
+                svc_label = None
             self.result = make_service_slot(
                 service_id=self.selected_key,
-                label=label_text or None,
+                label=svc_label,
                 args=self.args_var.get().strip(),
                 admin=bool(self.admin_var.get()),
             )
             self._close_dialog()
             return
 
-        self.error_var.set("Выберите действие из списка.")
+        self.error_var.set(
+            self._tr("err.choose_action", "Выберите действие из списка.")
+        )
 
     def _validate_args_or_warn(self) -> Tuple[bool, str]:
         """
@@ -943,10 +1043,25 @@ class AssignDialog:
         raw_args = self.args_var.get().strip()
         args_ok, err_msg = validate_launch_args(raw_args)
         if not args_ok:
+            # Сборка 14.003: локализованный заголовок и текст ошибки
+            # (validate_launch_args возвращает русские сообщения — при
+            # доступном ключе локализации используется перевод)
+            warn_title = self._tr("dlg.bad_args.title", "Некорректные аргументы")
+            warn_msg = err_msg
+            if '"' in raw_args and raw_args.count('"') % 2 != 0:
+                warn_msg = self._tr(
+                    "err.args_quote",
+                    'В аргументах запуска обнаружена незакрытая двойная кавычка (").',
+                )
+            elif any(ch in raw_args for ch in ("\r", "\n", "\x00")):
+                warn_msg = self._tr(
+                    "err.args_chars",
+                    "Аргументы запуска содержат недопустимые символы переноса строки.",
+                )
             show_warning_dialog(
                 self.win,
-                "Некорректные аргументы",
-                err_msg,
+                warn_title,
+                warn_msg,
                 self.theme,
             )
             self.args_entry.focus_set()
@@ -975,12 +1090,18 @@ def ask_confirm_dialog(
     message: str,
     confirm_text: str,
     theme_key: str,
+    localization: Optional[LocalizationManager] = None,
 ) -> bool:
     """
     Универсальный модальный диалог подтверждения («Сброс назначения», «Уменьшение сетки»).
     Кнопка «Отмена» всегда располагается самой правой, Esc эквивалентен «Отмена».
+
+    Сборка 14.003: активный менеджер локализации localization переводит кнопку
+    «Отмена» через tr("dlg.cancel") (при None — по-русски). Текст кнопки
+    подтверждения передаётся вызывающей стороной уже локализованным.
     """
     theme = THEMES.get(theme_key, THEMES["windows"])
+    tr_msg = _make_tr(localization)
     answer = {"ok": False}
 
     win = tk.Toplevel(parent)
@@ -1025,7 +1146,7 @@ def ask_confirm_dialog(
 
     cancel_btn = tk.Button(
         btn_bar,
-        text="Отмена",
+        text=tr_msg("dlg.cancel", "Отмена"),
         font=FONT_UI,
         fg=theme["fg"],
         bg=theme["btn_bg"],
@@ -1071,6 +1192,7 @@ def show_message_dialog(
     message: str,
     theme: Dict[str, str],
     kind: str = "warning",
+    localization: Optional[LocalizationManager] = None,
 ) -> None:
     """
     Универсальный темизированный информационный диалог с одной кнопкой.
@@ -1092,8 +1214,14 @@ def show_message_dialog(
         theme  — словарь темы оформления из core_v14.THEMES;
         kind   — тип сообщения: "warning" (кнопка «Закрыть», по умолчанию)
                  или "info" (кнопка «ОК»).
+        localization — сборка 14.003: активный менеджер локализации для
+                 перевода кнопки «Закрыть» / «ОК» (при None — по-русски).
     """
-    btn_text = "ОК" if kind == "info" else "Закрыть"
+    tr_msg = _make_tr(localization)
+    if kind == "info":
+        btn_text = tr_msg("dlg.ok", "ОК")
+    else:
+        btn_text = tr_msg("dlg.close", "Закрыть")
     win = tk.Toplevel(parent)
     win.withdraw()
     win.title(title)
@@ -1166,6 +1294,7 @@ def show_warning_dialog(
     title: str,
     message: str,
     theme: Dict[str, str],
+    localization: Optional[LocalizationManager] = None,
 ) -> None:
     """
     Темизированный диалог-предупреждение с одной кнопкой «Закрыть».
@@ -1173,22 +1302,31 @@ def show_warning_dialog(
     Сборка 12.007: оставлен как алиас show_message_dialog(..., kind="warning")
     для обратной совместимости с кодом, использующим старое имя функции.
     """
-    show_message_dialog(parent, title, message, theme, kind="warning")
+    show_message_dialog(parent, title, message, theme, kind="warning", localization=localization)
 
 
-def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
+def show_about_dialog(
+    parent: tk.Misc,
+    theme_key: str,
+    localization: Optional[LocalizationManager] = None,
+) -> None:
     """
     Модальный диалог «О программе».
 
     Кнопка «Закрыть» всегда располагается самой правой; Esc, Enter и крестик
     закрывают окно. Ссылка на сайт кликабельна и открывается в браузере
     по умолчанию через webbrowser.open.
+
+    Сборка 14.003: все тексты диалога переводятся через активный
+    LocalizationManager (при localization=None — эталонная русская
+    локализация).
     """
     theme = THEMES.get(theme_key, THEMES["windows"])
+    tr_about = _make_tr(localization)
 
     win = tk.Toplevel(parent)
     win.withdraw()
-    win.title("О программе")
+    win.title(tr_about("dlg.about.title", "О программе"))
     win.resizable(False, False)
     win.transient(parent)
     win.configure(bg=theme["bg"], padx=18, pady=14)
@@ -1206,7 +1344,10 @@ def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
 
     tk.Label(
         win,
-        text=f"Дата выпуска: {APP_RELEASE_DATE}",
+        text=tr_about(
+            "dlg.about.release",
+            f"Дата выпуска: {APP_RELEASE_DATE}",
+        ).replace("{date}", APP_RELEASE_DATE),
         font=FONT_UI,
         fg=theme["fg_muted"],
         bg=theme["bg"],
@@ -1216,9 +1357,10 @@ def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
     # Краткое описание приложения
     tk.Label(
         win,
-        text=(
+        text=tr_about(
+            "dlg.about.description",
             "Настольный лаунчер для Windows 10 для быстрого запуска "
-            "системных утилит, программ, файлов и веб-ссылок."
+            "системных утилит, программ, файлов и веб-ссылок.",
         ),
         font=FONT_UI,
         fg=theme["fg"],
@@ -1230,7 +1372,10 @@ def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
 
     tk.Label(
         win,
-        text=f"Автор: {APP_AUTHOR}",
+        text=tr_about(
+            "dlg.about.author",
+            f"Автор: {APP_AUTHOR}",
+        ).replace("{author}", APP_AUTHOR),
         font=FONT_UI,
         fg=theme["fg"],
         bg=theme["bg"],
@@ -1240,7 +1385,10 @@ def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
     # Кликабельная ссылка на сайт / репозиторий
     site_lbl = tk.Label(
         win,
-        text=f"Сайт: {APP_SITE}",
+        text=tr_about(
+            "dlg.about.site",
+            f"Сайт: {APP_SITE}",
+        ).replace("{site}", APP_SITE),
         font=FONT_UI,
         fg=theme["accent"],
         bg=theme["bg"],
@@ -1255,7 +1403,10 @@ def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
 
     tk.Label(
         win,
-        text=f"Лицензия: {APP_LICENSE}",
+        text=tr_about(
+            "dlg.about.license",
+            f"Лицензия: {APP_LICENSE}",
+        ).replace("{license}", APP_LICENSE),
         font=FONT_UI,
         fg=theme["fg"],
         bg=theme["bg"],
@@ -1276,7 +1427,7 @@ def show_about_dialog(parent: tk.Misc, theme_key: str) -> None:
 
     tk.Button(
         btn_bar,
-        text="Закрыть",
+        text=tr_about("dlg.close", "Закрыть"),
         font=FONT_UI_BOLD,
         fg=theme["accent_fg"],
         bg=theme["accent"],
