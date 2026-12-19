@@ -1,19 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v12 — главный модуль приложения (main_v12.py).
+LauncherPPK v13 — главный модуль приложения (main_v13.py), сборка 13.005.
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
 запуск назначенных действий по ЛКМ и редактирование/сброс по ПКМ.
+Сборка 13.003: перетаскивание занятых кнопок сетки зажатой ЛКМ
+(Drag-and-Drop) с перестановкой слотов через reorder_slots().
+Сборка 13.004: периодическая бегущая строка подсказок из UI_HINTS
+в верхней панели главного окна (с автопаузой при сворачивании/трее).
+Сборка 13.005: защита от запуска второго экземпляра (Single Instance)
+с активацией и выводом на передний план уже запущенного окна.
 """
 
+import random
 import sys
 import tkinter as tk
 from tkinter import filedialog
 from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
 
-from core_v12 import (
+from core_v13 import (
     APP_TITLE,
     APP_VERSION,
     BUTTON_HEIGHT,
@@ -24,9 +31,14 @@ from core_v12 import (
     MAX_GRID,
     MIN_GRID,
     THEMES,
+    UI_HINTS,
     SystemTrayIcon,
+    acquire_single_instance,
     build_icon,
     export_config_to_file,
+    check_activate_event,
+    close_activate_event,
+    create_activate_event,
     get_assigned_service_ids,
     get_slot_icon_key,
     import_config_from_file,
@@ -36,12 +48,15 @@ from core_v12 import (
     is_unc_path,
     check_unc_path_available,
     make_empty_slot,
+    release_single_instance,
+    reorder_slots,
     resize_slots,
     save_config,
     set_windows_autostart,
+    signal_existing_instance,
     validate_window_position,
 )
-from dialogs_v12 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
+from dialogs_v13 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
@@ -53,6 +68,18 @@ FONT_BTN_EMPTY = ("Segoe UI", 9)
 BTN_MIN_WIDTH = 155
 BTN_MAX_WIDTH = 215
 BTN_TWO_LINE_EXTRA = 5  # запас высоты кнопки при переносе названия на 2 строки
+
+# Сборка 13.003: порог смещения мыши (px), после которого нажатие на
+# занятую кнопку сетки превращается в перетаскивание (Drag-and-Drop).
+DRAG_THRESHOLD = 8
+
+# Сборка 13.004: бегущая строка подсказок в верхней панели.
+HINT_AREA_HEIGHT = 20       # высота области подсказок (px)
+HINT_FIRST_DELAY_MS = 3500  # пауза перед первым показом после запуска (мс)
+HINT_INTERVAL_MS = 25000    # пауза между подсказками (мс)
+HINT_SCROLL_STEP_PX = 1     # шаг прокрутки за тик (px)
+HINT_SCROLL_MS = 25         # период анимации (мс)
+HINT_SKIP_DELAY_MS = 300    # пауза перед следующей подсказкой после клика (мс)
 
 # Текстовый префикс предупреждения о недоступном пути (сборка 12.002):
 # используем текстовый префикс «[!] », а не отдельную иконку, чтобы не
@@ -174,10 +201,17 @@ class GridTile:
         index: int,
         on_left_click: Any,
         on_right_click: Any,
+        on_press: Optional[Any] = None,
+        on_motion: Optional[Any] = None,
+        on_release: Optional[Any] = None,
     ) -> None:
         self.index = index
         self.on_left_click = on_left_click
         self.on_right_click = on_right_click
+        # Сборка 13.003: необязательные коллбэки перетаскивания (Drag-and-Drop)
+        self.on_press = on_press
+        self.on_motion = on_motion
+        self.on_release = on_release
         self._hovered = False
         self._bg_normal = "#FFFFFF"
         self._bg_hover = "#E5F1FB"
@@ -213,6 +247,7 @@ class GridTile:
             widget.bind("<Enter>", self._on_enter)
             widget.bind("<Leave>", self._on_leave)
             widget.bind("<ButtonPress-1>", self._on_press)
+            widget.bind("<B1-Motion>", self._on_motion)
             widget.bind("<ButtonRelease-1>", self._on_release)
             widget.bind("<Button-3>", self._on_rclick)
 
@@ -283,8 +318,15 @@ class GridTile:
         self._hovered = False
         self._apply_bg(self._bg_normal)
 
-    def _on_press(self, _event: tk.Event) -> None:
+    def _on_press(self, event: tk.Event) -> None:
         self._apply_bg(self._bg_active)
+        if self.on_press is not None:
+            self.on_press(self, event)
+
+    def _on_motion(self, event: tk.Event) -> None:
+        # Сборка 13.003: движение с зажатой ЛКМ обрабатывает LauncherApp
+        if self.on_motion is not None:
+            self.on_motion(self, event)
 
     def _on_release(self, event: tk.Event) -> None:
         # Проверяем, что курсор остался в пределах плитки при отпускании ЛКМ
@@ -295,7 +337,11 @@ class GridTile:
         inside = (0 <= rx <= w) and (0 <= ry <= h)
         self._hovered = inside
         self._apply_bg(self._bg_hover if inside else self._bg_normal)
-        if inside:
+        if self.on_release is not None:
+            # Сборка 13.003: решение «запуск или сброс перетаскивания»
+            # принимает LauncherApp
+            self.on_release(self, event, inside)
+        elif inside:
             self.on_left_click(self.index)
 
     def _on_rclick(self, event: tk.Event) -> None:
@@ -305,12 +351,19 @@ class GridTile:
 class LauncherApp:
     """Главное окно приложения LauncherPPK v09."""
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, instance_mutex: Any = None, activate_event: Any = None) -> None:
         self.root = root
         self.root.withdraw()
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
         self.root.resizable(False, False)
         apply_window_icon(self.root)
+
+        # Сборка 13.005: Single Instance — хэндл мьютекса и именованного
+        # события активации (неблокируемо опрашивается таймером root.after
+        # в главном потоке Tkinter)
+        self._instance_mutex = instance_mutex
+        self._activate_event = activate_event
+        self._activate_poll_id: Optional[str] = None
 
         self.config: Dict[str, Any] = load_config()
         # Сборка 12.006: диагностическое предупреждение load_config() (если
@@ -322,6 +375,24 @@ class LauncherApp:
         self.tiles: List[GridTile] = []
         # Шрифт-измеритель для расчёта ширины кнопок по текстам подписей
         self._label_font = tkfont.Font(font=FONT_BTN)
+
+        # Сборка 13.004: состояние бегущей строки подсказок в верхней панели
+        self._hint_font = tkfont.Font(font=FONT_TOP)
+        self._hint_item: Optional[int] = None        # id текстового элемента канваса
+        self._hint_after_id: Optional[str] = None    # таймер ожидания показа
+        self._hint_scroll_id: Optional[str] = None   # таймер тика анимации
+        self._hint_x = 0.0                           # центр текста по X в канвасе
+        self._hint_text_width = 0                    # ширина текста в px
+        self._hint_last_index = -1                   # индекс последней подсказки
+
+        # Сборка 13.003: состояние перетаскивания занятых кнопок (Drag-and-Drop)
+        self._drag_pending = False   # ЛКМ нажата на занятой кнопке, перенос ещё не начат
+        self._drag_active = False    # перетаскивание активно (смещение >= порога)
+        self._drag_source: Optional[int] = None    # индекс исходной ячейки
+        self._drag_target: Optional[int] = None    # индекс целевой ячейки под курсором
+        self._drag_start: Tuple[int, int] = (0, 0)  # экранные координаты нажатия
+        self._drag_plate: Optional[tk.Toplevel] = None  # плавающая мини-плашка
+        self._drag_highlight_idx: Optional[int] = None  # подсвеченная целевая ячейка
 
         # Иконка системного трея. Коллбэки вызываются из фонового Win32-потока,
         # поэтому перенаправляем их в главный цикл Tkinter через root.after.
@@ -364,6 +435,17 @@ class LauncherApp:
         # Крестик закрытия и кнопка сворачивания окна
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self.root.bind("<Unmap>", self._on_unmap)
+        # Сборка 13.004: восстановление окна — возобновление бегущей строки
+        self.root.bind("<Map>", self._on_map)
+
+        # Сборка 13.003: безопасная отмена перетаскивания — Esc, потеря
+        # фокуса окна и нажатие на кнопку «Опции ▾»
+        self.root.bind("<Escape>", self._on_escape_press)
+        self.root.bind("<FocusOut>", lambda _e: self._cancel_drag())
+        self.options_btn.bind("<ButtonPress-1>", lambda _e: self._cancel_drag())
+
+        # Сборка 13.005: опрос именованного события активации от второй копии
+        self._start_activate_event_polling()
 
     @property
     def theme_key(self) -> str:
@@ -379,13 +461,19 @@ class LauncherApp:
         self.top_bar = tk.Frame(self.root, padx=8, pady=4)
         self.top_bar.pack(fill="x")
 
+        # Сборка 13.004: выравнивание буквы «О» по левому краю крайней левой
+        # кнопки сетки. Внешний padx кнопки остаётся 0 (кнопка стоит на 8 px —
+        # левом паддинге top_bar), рамка bd=1 добавляет 1 px, поэтому внутренний
+        # padx=5 даёт 8 + 1 + 5 = 14 px от левого края окна — ровно линию
+        # grid_frame padx=10 + ячейка padx=4. Зона клика сохраняется: ширина
+        # кнопки равна ширине текста + 2×5 px паддинга + рамка.
         self.options_btn = tk.Menubutton(
             self.top_bar,
             text="Опции ▾",
             font=FONT_TOP,
             relief="flat",
             bd=1,
-            padx=8,
+            padx=5,
             pady=2,
             cursor="hand2",
         )
@@ -469,6 +557,24 @@ class LauncherApp:
         self.options_menu.add_separator()
         self.options_menu.add_command(label="Выход", command=self._quit_app)
 
+        # Сборка 13.004: область бегущей строки подсказок справа от «Опции ▾».
+        # Нулевая запрошенная ширина (width=0, bd=0, highlightthickness=0)
+        # гарантирует, что канвас не увеличивает winfo_reqwidth() и не ломает
+        # автоподгонку окна под сетку через wm_geometry("").
+        # Правый отступ padx=(0, 6) выравнивает правую границу подсказок с
+        # правым краем крайней правой кнопки сетки (grid_frame padx=10 +
+        # ячейка padx=4 = 14 от края окна; top_bar уже даёт 8, не хватает 6).
+        self.hint_canvas = tk.Canvas(
+            self.top_bar,
+            height=HINT_AREA_HEIGHT,
+            width=0,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.hint_canvas.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.hint_canvas.bind("<Button-1>", self._on_hint_click)
+
         # Разделитель под верхней панелью
         self.top_sep = tk.Frame(self.root, height=1)
         self.top_sep.pack(fill="x")
@@ -511,6 +617,9 @@ class LauncherApp:
                     index=idx,
                     on_left_click=self._on_tile_left_click,
                     on_right_click=self._on_tile_right_click,
+                    on_press=self._on_tile_press,
+                    on_motion=self._on_tile_motion,
+                    on_release=self._on_tile_release,
                 )
                 tile.border_frame.grid(row=r, column=c, padx=4, pady=4)
                 self.tiles.append(tile)
@@ -615,6 +724,12 @@ class LauncherApp:
             activeforeground=t["fg"],
         )
 
+        # Сборка 13.004: бегущая строка — фон как у верхней панели,
+        # текст приглушённым (вторичным) цветом активной темы
+        self.hint_canvas.configure(bg=t["panel_bg"])
+        if self._hint_item is not None:
+            self.hint_canvas.itemconfigure(self._hint_item, fill=t["fg_muted"])
+
         for menu in (
             self.options_menu,
             self.grid_menu,
@@ -717,6 +832,10 @@ class LauncherApp:
 
     def _on_unmap(self, _event: tk.Event) -> None:
         """Сворачивание в трей при нажатии стандартной кнопки сворачивания."""
+        # Сборка 13.004: при сворачивании/скрытии окна отменяем таймеры
+        # подсказок для экономии CPU, но НЕ удаляем текущий текст —
+        # при восстановлении прокрутка возобновится с текущей позиции
+        self._pause_hints()
         if not bool(self.config.get("minimize_to_tray", False)):
             return
         try:
@@ -744,6 +863,9 @@ class LauncherApp:
         self.root.focus_force()
         # Убираем иконку из трея, чтобы не дублировать окно на панели задач
         self.tray.hide()
+        # Сборка 13.004: возобновление бегущей строки подсказок
+        # (дублирующая привязка <Map> защищена от повторного планирования)
+        self._resume_or_restart_hints()
         # Сборка 12.006: отложенное предупреждение конфигурации показывается
         # при первом разворачивании окна из трея
         if self._pending_load_warning:
@@ -751,9 +873,223 @@ class LauncherApp:
 
     def _quit_app(self) -> None:
         """Полный выход: сохранить позицию, уничтожить иконку трея, закрыть окно."""
+        # Сборка 13.004: гарантированная отмена всех таймеров подсказок
+        self._stop_hints()
         self._save_window_pos()
+        # Сборка 13.005: остановка опроса события активации и освобождение
+        # ресурсов Single Instance (событие + мьютекс)
+        self._teardown_single_instance()
         self.tray.destroy()
         self.root.destroy()
+
+    # ==================== Single Instance (сборка 13.005) ====================
+
+    def _start_activate_event_polling(self) -> None:
+        """Запускает периодический опрос именованного события активации.
+
+        Сигнал от второй копии передаётся событием ядра Windows
+        (Single Instance, сборка 13.005). Неблокирующая проверка
+        (WaitForSingleObject с таймаутом 0 мс) выполняется раз в 200 мс
+        штатным таймером root.after() в главном потоке Tkinter — внешние
+        коллбэки из системных оконных процедур полностью исключены.
+        """
+        if self._activate_event is None:
+            return
+        self._activate_poll_id = self.root.after(200, self._poll_activate_event)
+
+    def _poll_activate_event(self) -> None:
+        """Неблокирующе опрашивает событие активации и планирует следующий опрос.
+
+        При signaled-состоянии события выводит окно на передний план через
+        _bring_to_front(); опрос продолжается в любом случае, пока таймер
+        не отменён при выходе из приложения (_teardown_single_instance).
+        """
+        self._activate_poll_id = None
+        if check_activate_event(self._activate_event):
+            self._bring_to_front()
+        self._activate_poll_id = self.root.after(200, self._poll_activate_event)
+
+    def _bring_to_front(self) -> None:
+        """Выводит главное окно на передний план по сигналу второй копии (главный поток Tk)."""
+        try:
+            state = self.root.state()
+            visible = self.root.winfo_viewable()
+        except tk.TclError:
+            return
+        # Окно скрыто в трее или свёрнуто — восстанавливаем существующим механизмом
+        if state in ("iconic", "withdrawn") or not visible:
+            self._tray_restore()
+        self.root.lift()
+        # Кратковременный TOPMOST: Windows гарантированно покажет окно пользователю
+        self.root.attributes("-topmost", True)
+        self.root.after(50, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+
+    def _teardown_single_instance(self) -> None:
+        """Отменяет опрос события, закрывает событие и освобождает мьютекс Single Instance."""
+        if self._activate_poll_id is not None:
+            try:
+                self.root.after_cancel(self._activate_poll_id)
+            except Exception:
+                pass
+            self._activate_poll_id = None
+        close_activate_event(self._activate_event)
+        self._activate_event = None
+        release_single_instance(self._instance_mutex)
+        self._instance_mutex = None
+
+    # ==================== Бегущая строка подсказок (сборка 13.004) ====================
+
+    def _hints_visible(self) -> bool:
+        """Проверяет, что окно видимое и не свёрнуто (таймеры могут работать)."""
+        try:
+            if not self.root.winfo_ismapped():
+                return False
+            if self.root.state() != "normal":
+                return False
+        except tk.TclError:
+            return False
+        return True
+
+    def _resume_hints(self, delay_ms: Optional[int] = None) -> None:
+        """Запускает/возобновляет показ подсказок, если окно видимое.
+
+        Повторное планирование исключается: если таймер ожидания уже
+        установлен, новый не создаётся. При первой показе задержка
+        HINT_FIRST_DELAY_MS, далее — HINT_INTERVAL_MS.
+        """
+        if self._hint_after_id is not None:
+            return
+        if not self._hints_visible():
+            return
+        if delay_ms is None:
+            delay_ms = (
+                HINT_FIRST_DELAY_MS if self._hint_last_index < 0 else HINT_INTERVAL_MS
+            )
+        self._hint_after_id = self.root.after(delay_ms, self._show_next_hint)
+
+    def _stop_hints(self) -> None:
+        """Отменяет все таймеры подсказок и очищает текст (выход, клик по подсказке)."""
+        if self._hint_after_id is not None:
+            self.root.after_cancel(self._hint_after_id)
+            self._hint_after_id = None
+        if self._hint_scroll_id is not None:
+            self.root.after_cancel(self._hint_scroll_id)
+            self._hint_scroll_id = None
+        self._clear_hint_text()
+
+    def _pause_hints(self) -> None:
+        """Отменяет таймеры подсказок, НЕ удаляя текст с канваса (пауза при сворачивании).
+
+        Текст остаётся видимым на холсте — при восстановлении окна прокрутка
+        возобновится с текущей позиции через _scroll_hint().
+        """
+        if self._hint_after_id is not None:
+            self.root.after_cancel(self._hint_after_id)
+            self._hint_after_id = None
+        if self._hint_scroll_id is not None:
+            self.root.after_cancel(self._hint_scroll_id)
+            self._hint_scroll_id = None
+
+    def _resume_or_restart_hints(self) -> None:
+        """Возобновляет прокрутку подсказки или планирует показ следующей.
+
+        Если на канвасе есть недоехавший текст (_hint_item is not None) —
+        просто запускает _scroll_hint() с текущей позиции. Если текста нет
+        (была пауза между подсказками) — вызывает _resume_hints() для
+        планирования показа следующей.
+        """
+        if self._hint_item is not None and self._hint_scroll_id is None:
+            # Есть активный текст, но таймер прокрутки отменён (пауза) —
+            # возобновляем плавную прокрутку с текущей позиции
+            self._scroll_hint()
+        else:
+            # Текста нет (была пауза) или прокрутка уже идёт —
+            # штатное планирование через _resume_hints()
+            self._resume_hints()
+
+    def _clear_hint_text(self) -> None:
+        """Удаляет текстовый элемент подсказки с канваса."""
+        if self._hint_item is not None:
+            try:
+                self.hint_canvas.delete(self._hint_item)
+            except tk.TclError:
+                pass
+            self._hint_item = None
+
+    def _show_next_hint(self) -> None:
+        """Выбирает случайную подсказку и запускает плавный проезд справа налево.
+
+        Индекс подсказки не совпадает с только что показанной.
+        """
+        # Багозащита: отменяем все активные таймеры подсказок и очищаем холст,
+        # чтобы на нём физически не могло остаться замершего старого текста
+        # (особенно при смене размера сетки — 2×2 → 4×4).
+        if self._hint_after_id is not None:
+            self.root.after_cancel(self._hint_after_id)
+            self._hint_after_id = None
+        if self._hint_scroll_id is not None:
+            self.root.after_cancel(self._hint_scroll_id)
+            self._hint_scroll_id = None
+        self.hint_canvas.delete("all")
+        self._hint_item = None
+
+        if not self._hints_visible() or not UI_HINTS:
+            return
+        candidates = [i for i in range(len(UI_HINTS)) if i != self._hint_last_index]
+        idx = random.choice(candidates)
+        self._hint_last_index = idx
+        text = UI_HINTS[idx]
+        t = self.theme
+        area_w = self.hint_canvas.winfo_width()
+        if area_w <= 1:
+            # Окно ещё не отрисовано — резервная ширина для старта
+            area_w = 200
+        text_w = self._hint_font.measure(text)
+        self._hint_text_width = text_w
+        # Центр текста стартует полностью за правым краем области
+        self._hint_x = float(area_w + text_w / 2 + 8)
+        self._hint_item = self.hint_canvas.create_text(
+            self._hint_x,
+            HINT_AREA_HEIGHT // 2,
+            text=text,
+            anchor="center",
+            font=FONT_TOP,
+            fill=t["fg_muted"],
+        )
+        self._scroll_hint()
+
+    def _scroll_hint(self) -> None:
+        """Тик анимации: сдвиг текста на 1 px; после полного ухода за левый
+        край текст очищается и планируется следующий цикл подсказок."""
+        if self._hint_item is None:
+            return
+        if not self._hints_visible():
+            # Окно свёрнуто/скрыто — отменяем таймеры без удаления текста,
+            # при восстановлении прокрутка продолжится с текущей позиции
+            self._pause_hints()
+            return
+        self._hint_x -= HINT_SCROLL_STEP_PX
+        self.hint_canvas.move(self._hint_item, -HINT_SCROLL_STEP_PX, 0)
+        if self._hint_x + self._hint_text_width / 2 < 0:
+            # Подсказка полностью ушла за левый край — пауза до следующего цикла
+            self._clear_hint_text()
+            self._hint_after_id = self.root.after(HINT_INTERVAL_MS, self._show_next_hint)
+        else:
+            self._hint_scroll_id = self.root.after(HINT_SCROLL_MS, self._scroll_hint)
+
+    def _on_hint_click(self, _event: tk.Event) -> None:
+        """ЛКМ по области подсказки: скрыть текущую и досрочно показать следующую."""
+        self._stop_hints()
+        if self._hints_visible():
+            self._hint_after_id = self.root.after(
+                HINT_SKIP_DELAY_MS, self._show_next_hint
+            )
+
+    def _on_map(self, _event: tk.Event) -> None:
+        """Восстановление окна (из свёрнутого состояния или из трея):
+        возобновление прокрутки подсказки или планирование следующей."""
+        self._resume_or_restart_hints()
 
     # ==================== Чекбоксы подменю «Windows» ====================
 
@@ -1084,7 +1420,183 @@ class LauncherApp:
                 kind="warning",
             )
 
+    # ==================== Перетаскивание кнопок (Drag-and-Drop), сборка 13.003 ====================
+
+    def _on_tile_press(self, tile: "GridTile", event: tk.Event) -> None:
+        """Фиксирует начало возможного перетаскивания на занятой ячейке.
+
+        Пустые кнопки («+ Назначить») в перетаскивании не участвуют:
+        для них нажатие/отпускание по-прежнему открывает диалог назначения.
+        """
+        slots = self.config["slots"]
+        idx = tile.index
+        self._drag_pending = False
+        self._drag_source = None
+        self._drag_target = None
+        if idx >= len(slots):
+            return
+        slot = slots[idx]
+        if not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY:
+            return
+        self._drag_pending = True
+        self._drag_source = idx
+        self._drag_start = (event.x_root, event.y_root)
+
+    def _on_tile_motion(self, tile: "GridTile", event: tk.Event) -> None:
+        """Обрабатывает движение с зажатой ЛКМ: активация переноса по порогу 8 px."""
+        if not self._drag_pending or self._drag_source is None:
+            return
+        start_x, start_y = self._drag_start
+        dx = event.x_root - start_x
+        dy = event.y_root - start_y
+        if not self._drag_active:
+            # Пока смещение меньше порога — считаем обычным кликом
+            if abs(dx) < DRAG_THRESHOLD and abs(dy) < DRAG_THRESHOLD:
+                return
+            self._start_drag()
+        self._update_drag(event.x_root, event.y_root)
+
+    def _start_drag(self) -> None:
+        """Активирует режим перетаскивания: курсор "fleur" и плавающая плашка."""
+        slots = self.config["slots"]
+        src = self._drag_source
+        if src is None or src >= len(slots):
+            return
+        slot = slots[src]
+        t = self.theme
+        self._drag_active = True
+        self.root.config(cursor="fleur")
+
+        # Плавающая мини-плашка в цветах текущей темы с рамкой
+        plate = tk.Toplevel(self.root)
+        plate.overrideredirect(True)
+        plate.attributes("-topmost", True)
+        outer = tk.Frame(plate, bg=t["border"])
+        outer.pack(padx=1, pady=1)
+        inner = tk.Frame(outer, bg=t["popup_bg"])
+        inner.pack(padx=1, pady=1)
+        icon_img = self._get_icon(get_slot_icon_key(slot), t["fg"])
+        icon_lbl = tk.Label(inner, image=icon_img, bg=t["popup_bg"], bd=0)
+        icon_lbl.pack(side="left", padx=(8, 6), pady=4)
+        label = _raw_slot_label(slot)
+        text_lbl = tk.Label(
+            inner,
+            text=_ellipsize_text(label, self._label_font, 160),
+            bg=t["popup_bg"],
+            fg=t["fg"],
+            font=FONT_TOP,
+            bd=0,
+        )
+        text_lbl.pack(side="left", padx=(0, 10), pady=4)
+        self._drag_plate = plate
+        # Начальная позиция: со смещением, чтобы плашка не перекрывала курсор
+        self._update_drag(self._drag_start[0], self._drag_start[1])
+
+    def _update_drag(self, x_root: int, y_root: int) -> None:
+        """Перемещает плавающую плашку и подсвечивает целевую ячейку под курсором."""
+        if self._drag_plate is not None:
+            # Смещение +14/+14 px от курсора: плашка не мешает определению
+            # целевой ячейки под курсором
+            self._drag_plate.geometry(f"+{x_root + 14}+{y_root + 14}")
+        target = self._find_tile_at(x_root, y_root)
+        if target is not None and target != self._drag_source:
+            self._drag_target = target
+            self._highlight_tile(target)
+        else:
+            self._drag_target = None
+            self._clear_tile_highlight()
+
+    def _find_tile_at(self, x_root: int, y_root: int) -> Optional[int]:
+        """Возвращает индекс ячейки сетки по экранным координатам курсора.
+
+        Проверка по координатам внутренних областей ячеек надёжнее всего.
+        """
+        for tile in self.tiles:
+            wx = tile.inner.winfo_rootx()
+            wy = tile.inner.winfo_rooty()
+            ww = tile.inner.winfo_width()
+            wh = tile.inner.winfo_height()
+            if wx <= x_root < wx + ww and wy <= y_root < wy + wh:
+                return tile.index
+        return None
+
+    def _highlight_tile(self, idx: int) -> None:
+        """Подсвечивает целевую ячейку, снимая подсветку с предыдущей."""
+        if self._drag_highlight_idx is not None and self._drag_highlight_idx != idx:
+            self._restore_tile_bg(self._drag_highlight_idx)
+        self._drag_highlight_idx = idx
+        if 0 <= idx < len(self.tiles):
+            self.tiles[idx]._apply_bg(self.theme["btn_active"])
+
+    def _clear_tile_highlight(self) -> None:
+        """Снимает подсветку целевой ячейки и восстанавливает её фон."""
+        if self._drag_highlight_idx is not None:
+            self._restore_tile_bg(self._drag_highlight_idx)
+            self._drag_highlight_idx = None
+
+    def _restore_tile_bg(self, idx: int) -> None:
+        """Восстанавливает обычный/наведённый фон плитки после подсветки."""
+        if 0 <= idx < len(self.tiles):
+            tile = self.tiles[idx]
+            tile._apply_bg(tile._bg_hover if tile._hovered else tile._bg_normal)
+
+    def _on_tile_release(self, tile: "GridTile", event: tk.Event, inside: bool) -> None:
+        """Отпускание ЛКМ: сброс перетаскивания либо штатный запуск назначения."""
+        if self._drag_active:
+            src = self._drag_source
+            target = self._drag_target
+            self._finish_drag()
+            if (
+                src is not None
+                and target is not None
+                and target != src
+                and src < len(self.config["slots"])
+            ):
+                self.config["slots"] = reorder_slots(self.config["slots"], src, target)
+                save_config(self.config)
+                # Перерисовка сетки: индикаторы [!] и проверка доступности
+                # путей пересчитываются для новых позиций кнопок
+                self._refresh_tiles()
+                self._fit_window_to_grid()
+            return
+        self._cancel_drag()
+        if inside:
+            self._on_tile_left_click(tile.index)
+
+    def _finish_drag(self) -> None:
+        """Уничтожает плавающую плашку и полностью сбрасывает состояние переноса."""
+        if self._drag_plate is not None:
+            try:
+                self._drag_plate.destroy()
+            except tk.TclError:
+                pass
+            self._drag_plate = None
+        self._clear_tile_highlight()
+        try:
+            self.root.config(cursor="")
+        except tk.TclError:
+            pass
+        self._drag_active = False
+        self._drag_pending = False
+        self._drag_source = None
+        self._drag_target = None
+
+    def _cancel_drag(self) -> None:
+        """Безопасная отмена перетаскивания (Esc, потеря фокуса, перед меню)."""
+        if self._drag_active or self._drag_pending:
+            self._finish_drag()
+
+    def _on_escape_press(self, _event: tk.Event) -> Optional[str]:
+        """Esc во время перетаскивания мгновенно отменяет перенос (без сворачивания в трей)."""
+        if self._drag_active:
+            self._cancel_drag()
+            return "break"
+        return None
+
     def _on_tile_right_click(self, index: int, x_root: int, y_root: int) -> None:
+        # Сборка 13.003: перед открытием контекстного меню сбрасываем
+        # состояние перетаскивания, чтобы плавающая плашка не зависала
+        self._cancel_drag()
         slots = self.config["slots"]
         if index >= len(slots):
             return
@@ -1139,8 +1651,16 @@ class LauncherApp:
 
 
 def main() -> None:
+    # Сборка 13.005: защита от запуска второго экземпляра. Если приложение
+    # уже работает — сигнализируем ему именованным событием активации и
+    # тихо завершаемся, не создавая окна и не трогая config.json.
+    is_primary, instance_mutex = acquire_single_instance()
+    if not is_primary:
+        signal_existing_instance()
+        return
+    activate_event = create_activate_event()
     root = tk.Tk()
-    LauncherApp(root)
+    LauncherApp(root, instance_mutex=instance_mutex, activate_event=activate_event)
     root.mainloop()
 
 

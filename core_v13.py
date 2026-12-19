@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v09 — модуль ядра (core_v09.py).
-Содержит модели данных, 14 встроенных служб Windows 10, темы оформления,
+LauncherPPK v13 — модуль ядра (core_v13.py), сборка 13.005.
+Содержит модели данных, 18 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
 """
@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "12.007"
+APP_VERSION = "13.005"
 APP_RELEASE_DATE = "18.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
@@ -80,13 +80,26 @@ MAX_BUTTON_LABEL_LEN = 48
 # с большой вероятностью будет сокращён с многоточием «…»
 BUTTON_LABEL_WARN_LEN = 34
 
+# Сборка 13.003–13.004: короткие подсказки для интерфейса.
+# С сборки 13.004 периодически показываются бегущей строкой
+# в верхней панели главного окна (модуль main).
+UI_HINTS: Tuple[str, ...] = (
+    "Перетащите кнопку зажатой ЛКМ на другую ячейку сетки, чтобы поменять их местами.",
+    "ПКМ по кнопке — изменить или сбросить её назначение.",
+    "Размер сетки меняется от 2×2 до 5×5 — назначения кнопок сохраняются.",
+    "Темы «Стандартная Windows», «День» и «Ночь» переключаются в меню «Опции ▾».",
+    "Экспорт настроек сохраняет назначения кнопок в резервный файл.",
+    "Импорт настроек загружает назначения кнопок из сохранённого файла.",
+    "Esc во время перетаскивания отменяет операцию.",
+)
+
 # Типы слотов
 KIND_EMPTY = "empty"
 KIND_SERVICE = "service"
 KIND_URL = "url"
 KIND_FILE = "file"
 
-# 14 встроенных системных служб Windows 10
+# 18 встроенных системных служб Windows 10/11
 SERVICES: List[Dict[str, Any]] = [
     {
         "id": "devmgmt",
@@ -199,6 +212,38 @@ SERVICES: List[Dict[str, Any]] = [
         "args": "",
         "admin": False,
         "icon": "apps",
+    },
+    {
+        "id": "msconfig",
+        "name": "Конфигурация системы",
+        "cmd": "msconfig.exe",
+        "args": "",
+        "admin": True,
+        "icon": "msconfig",
+    },
+    {
+        "id": "taskschd",
+        "name": "Планировщик заданий",
+        "cmd": "taskschd.msc",
+        "args": "",
+        "admin": False,
+        "icon": "taskschd",
+    },
+    {
+        "id": "resmon",
+        "name": "Монитор ресурсов",
+        "cmd": "resmon.exe",
+        "args": "",
+        "admin": False,
+        "icon": "resmon",
+    },
+    {
+        "id": "cleanmgr",
+        "name": "Очистка диска",
+        "cmd": "cleanmgr.exe",
+        "args": "",
+        "admin": False,
+        "icon": "cleanmgr",
     },
 ]
 
@@ -325,7 +370,7 @@ def make_service_slot(
     args: Optional[str] = None,
     admin: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Создаёт слот для одной из 14 встроенных системных служб."""
+    """Создаёт слот для одной из 18 встроенных системных служб."""
     svc = SERVICES_BY_ID.get(service_id)
     if not svc:
         return make_empty_slot()
@@ -844,6 +889,129 @@ def resize_slots(
                     dropped += 1
 
     return new_slots, dropped
+
+
+def _is_empty_slot(slot: Any) -> bool:
+    """Возвращает True, если ячейка сетки считается пустой («+ Назначить»).
+
+    Пустым является любой из вариантов: None, значение не-словарь или
+    словарь с kind == KIND_EMPTY (именно такой создаёт make_empty_slot()
+    при нормализации конфигурации).
+    """
+    if slot is None or not isinstance(slot, dict):
+        return True
+    return slot.get("kind", KIND_EMPTY) == KIND_EMPTY
+
+
+def reorder_slots(
+    slots: List[Optional[Dict[str, Any]]],
+    source_idx: int,
+    target_idx: int,
+) -> List[Optional[Dict[str, Any]]]:
+    """
+    Сборка 13.003 (исправление): переставляет слоты по принципу «пятнашки».
+
+    ЖЁСТКОЕ ПРАВИЛО: если целевая ячейка пуста (None или слот с
+    kind == KIND_EMPTY, т. е. «+ Назначить»), перетаскиваемое назначение
+    прямо встаёт в target_idx, source_idx становится None (освобождается),
+    остальные ячейки НЕ сдвигаются — функция сразу возвращает результат.
+
+    Сдвиг вправо/влево («пятнашки» до ближайшей пустой ячейки) выполняется
+    ТОЛЬКО тогда, когда целевая ячейка уже занята.
+
+    Параметры:
+        slots      — список слотов (dict назначения или None для пустой ячейки);
+        source_idx — индекс перетаскиваемого слота;
+        target_idx — индекс целевой ячейки.
+
+    Возвращает НОВЫЙ список той же длины; исходный список не мутируется.
+
+    Валидация: при выходе индексов за границы, source_idx == target_idx или
+    пустом source_idx возвращается копия list(slots) без изменений.
+
+    Пустой ячейкой считается любое из значений: None, не-словарь или
+    словарь с kind == KIND_EMPTY (см. _is_empty_slot()).
+
+    Логика:
+        а) Целевая ячейка пуста — назначение переносится в target_idx,
+           source_idx становится None, остальные ячейки не сдвигаются.
+        б) Целевая ячейка занята — сначала освобождается source_idx (оно
+           автоматически становится кандидатом в пустые ячейки), затем:
+           - при наличии пустой ячейки справа от target_idx (включая
+             освободившийся source_idx, если source_idx > target_idx)
+             элементы от target_idx до ближайшей пустой ячейки сдвигаются
+             на 1 позицию вправо, всё, что правее пустой ячейки, не трогается;
+           - иначе при наличии пустой ячейки левее target_idx (включая
+             source_idx, если source_idx < target_idx) элементы сдвигаются
+             на 1 позицию влево до этой пустой ячейки;
+           - если пустых ячеек нет вовсе (сетка заполнена на 100%),
+             выполняется обычная вставка со сдвигом: элемент извлекается
+             из source_idx и вставляется в target_idx.
+    """
+    total = len(slots)
+
+    # Валидация индексов и состояния исходной ячейки
+    if not (isinstance(source_idx, int) and 0 <= source_idx < total):
+        return list(slots)
+    if not (isinstance(target_idx, int) and 0 <= target_idx < total):
+        return list(slots)
+    if source_idx == target_idx:
+        return list(slots)
+    if _is_empty_slot(slots[source_idx]):
+        return list(slots)
+
+    new_slots = list(slots)
+    dragged = new_slots[source_idx]
+
+    # ЖЁСТКОЕ ПРАВИЛО: целевая ячейка пуста («+ Назначить») — перетаскиваемое
+    # назначение прямо встаёт в target_idx, исходная ячейка освобождается,
+    # остальные ячейки НЕ сдвигаются; функция сразу возвращает результат
+    if _is_empty_slot(new_slots[target_idx]):
+        new_slots[target_idx] = dragged
+        new_slots[source_idx] = None
+        return new_slots
+
+    # Целевая ячейка ЗАНЯТА: только теперь освобождаем исходную ячейку
+    # (она автоматически становится кандидатом в пустую) и выполняем
+    # сдвиг «пятнашками» до ближайшей пустой ячейки
+    new_slots[source_idx] = None
+
+    # Ищем ближайшую пустую ячейку справа от target_idx
+    empty_idx = -1
+    for i in range(target_idx + 1, total):
+        if _is_empty_slot(new_slots[i]):
+            empty_idx = i
+            break
+
+    if empty_idx != -1:
+        # Сдвигаем элементы от target_idx до пустой ячейки на 1 вправо
+        # (пустая ячейка заполняется, всё, что правее неё, не трогается)
+        for i in range(empty_idx, target_idx, -1):
+            new_slots[i] = new_slots[i - 1]
+        new_slots[target_idx] = dragged
+        return new_slots
+
+    # Справа пустых ячеек нет — ищем ближайшую пустую левее target_idx
+    for i in range(target_idx - 1, -1, -1):
+        if _is_empty_slot(new_slots[i]):
+            empty_idx = i
+            break
+
+    if empty_idx != -1:
+        # Сдвигаем элементы от пустой ячейки до target_idx на 1 влево,
+        # затем ставим перетаскиваемый элемент в target_idx
+        for i in range(empty_idx, target_idx):
+            new_slots[i] = new_slots[i + 1]
+        new_slots[target_idx] = dragged
+        return new_slots
+
+    # Ветка для сетки, заполненной на 100%: обычная вставка со сдвигом.
+    # (Достижима только при альтернативной политике валидации индексов.)
+    result = [s for idx, s in enumerate(slots) if idx != source_idx]
+    insert_at = target_idx if source_idx > target_idx else target_idx - 1
+    insert_at = max(0, min(insert_at, len(result)))
+    result.insert(insert_at, dragged)
+    return result
 
 
 def is_slot_target_available(slot: Dict[str, Any]) -> bool:
@@ -1617,6 +1785,90 @@ _ICON_PATTERNS: Dict[str, List[str]] = {
         "..................",
         "..................",
     ],
+    # Сборка 13.002: шестерёнка конфигурации системы с галочкой подтверждения.
+    "msconfig": [
+        "..................",
+        ".......####.......",
+        "....###....###....",
+        "....#..####..#....",
+        "..###.#....#.###..",
+        "..#...#....#...#..",
+        "..#...#....#...#..",
+        "..###.#....#.###..",
+        "....#..####..#....",
+        "....###....###....",
+        ".......####.......",
+        "..................",
+        ".............##...",
+        "..#.........##....",
+        "..##.......##.....",
+        "...##.....##......",
+        "....######........",
+        "..................",
+    ],
+    # Сборка 13.002: циферблат планировщика заданий со стрелками расписания.
+    "taskschd": [
+        "..................",
+        "..................",
+        "..................",
+        "......######......",
+        ".....##....##.....",
+        "....#...#....#....",
+        "...#....#.....#...",
+        "...#....#.....#...",
+        "...#....####..#...",
+        "...#..........#...",
+        "....#........#....",
+        ".....##....##.....",
+        "......######......",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 13.002: столбики нагрузки монитора ресурсов на общей шкале.
+    "resmon": [
+        "..................",
+        "..................",
+        "..........##......",
+        "..........##......",
+        "..........##......",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##..##..##..##..",
+        "..##############..",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 13.002: накопитель с метёлкой очистки (щетиной вниз).
+    "cleanmgr": [
+        "..................",
+        "..##############..",
+        "..#............#..",
+        "..#............#..",
+        "..##############..",
+        "..#..##....##..#..",
+        "..#............#..",
+        "..##############..",
+        "..................",
+        "............#.....",
+        "...........#......",
+        "..........#.......",
+        ".......#######....",
+        ".....#.#.#.#......",
+        "....#.#.#.#.......",
+        "..................",
+        "..................",
+        "..................",
+    ],
 }
 
 
@@ -1656,8 +1908,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v12.py, расположенному рядом с core_v12.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v12.py")
+    """Возвращает путь к main_v13.py, расположенному рядом с core_v13.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v13.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:
@@ -1665,7 +1917,7 @@ def build_autostart_command(minimized: bool = False) -> str:
     Формирует строку запуска для автозагрузки Windows.
 
     Для EXE-сборки (sys.frozen) используется только путь к исполняемому файлу,
-    иначе — путь к python и main_v12.py. При minimized=True добавляется
+    иначе — путь к python и main_v13.py. При minimized=True добавляется
     аргумент « --minimized».
     """
     if getattr(sys, "frozen", False):
@@ -2179,3 +2431,149 @@ class SystemTrayIcon:
         self._running = False
         self._icon_present = False
         self._hwnd = None
+
+
+# ==================== Защита от второго экземпляра (Single Instance, сборка 13.005) ====================
+
+# Имя системного мьютекса, предотвращающего запуск второй копии приложения.
+# Префикс "Local\" ограничивает область действия мьютекса текущей сессией пользователя.
+SINGLE_INSTANCE_MUTEX_NAME = "Local\\LauncherPPK_SingleInstance_Mutex"
+
+# Имя именованного auto-reset события для сигнала активации уже запущенному
+# экземпляру (сборка 13.005: замена перехвата WNDPROC на событие ядра Windows).
+SINGLE_INSTANCE_EVENT_NAME = "Local\\LauncherPPK_Activate_Event"
+
+ERROR_ALREADY_EXISTS = 183   # CreateMutexW: мьютекс уже существует (запущена вторая копия)
+WAIT_OBJECT_0 = 0            # WaitForSingleObject: событие в signaled-состоянии
+EVENT_MODIFY_STATE = 0x0002  # OpenEventW: права на SetEvent для события
+
+if sys.platform == "win32":
+    # Отдельный хэндл kernel32 с use_last_error: только через него
+    # ctypes.get_last_error() возвращает результат GetLastError().
+    _kernel32_le = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32_le.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32_le.CreateMutexW.restype = wintypes.HANDLE
+    _kernel32_le.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32_le.CloseHandle.restype = wintypes.BOOL
+
+    # Именованное событие активации Single Instance: явные прототипы
+    # (хэндлы — c_void_p, коды возврата — c_uint32 / c_int, имена — c_wchar_p).
+    _kernel32_le.CreateEventW.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p,
+    ]
+    _kernel32_le.CreateEventW.restype = ctypes.c_void_p
+    _kernel32_le.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    _kernel32_le.OpenEventW.restype = ctypes.c_void_p
+    _kernel32_le.SetEvent.argtypes = [ctypes.c_void_p]
+    _kernel32_le.SetEvent.restype = ctypes.c_int
+    _kernel32_le.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    _kernel32_le.WaitForSingleObject.restype = ctypes.c_uint32
+
+
+def acquire_single_instance(mutex_name: str = SINGLE_INSTANCE_MUTEX_NAME) -> Tuple[bool, Any]:
+    """
+    Пытается стать основным (единственным) экземпляром приложения.
+
+    Создаёт системный мьютекс через kernel32.CreateMutexW. Если мьютекс уже
+    существует (GetLastError() == ERROR_ALREADY_EXISTS == 183), полученный
+    хэндл закрывается и возвращается (False, None) — вызывающий код должен
+    отправить сигнал активации запущенному экземпляру
+    (signal_existing_instance()) и тихо завершиться. На не-Windows платформах
+    всегда возвращает (True, None).
+    """
+    if sys.platform != "win32":
+        return True, None
+    ctypes.set_last_error(0)
+    handle = _kernel32_le.CreateMutexW(None, False, mutex_name)
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        if handle:
+            try:
+                _kernel32_le.CloseHandle(handle)
+            except Exception:
+                pass
+        return False, None
+    return True, handle
+
+
+def release_single_instance(mutex_handle: Any) -> None:
+    """Безопасно закрывает хэндл мьютекса Single Instance при завершении работы."""
+    if sys.platform != "win32" or not mutex_handle:
+        return
+    try:
+        _kernel32_le.CloseHandle(mutex_handle)
+    except Exception:
+        pass
+
+
+def create_activate_event(event_name: str = SINGLE_INSTANCE_EVENT_NAME) -> Any:
+    """
+    Создаёт именованное auto-reset событие активации (сборка 13.005).
+
+    Вызывает kernel32.CreateEventW(None, False, False, event_name):
+    событие в начальном unsignaled-состоянии, автоматически сбрасываемое
+    системой после каждого ожидания. Возвращает хэндл события (или None
+    при ошибке либо вне Windows).
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        handle = _kernel32_le.CreateEventW(None, False, False, event_name)
+    except Exception:
+        return None
+    return handle if handle else None
+
+
+def signal_existing_instance(event_name: str = SINGLE_INSTANCE_EVENT_NAME) -> bool:
+    """
+    Сигнализирует уже запущенному экземпляру об активации.
+
+    Открывает событие через kernel32.OpenEventW(EVENT_MODIFY_STATE),
+    переводит его в signaled-состояние через kernel32.SetEvent и сразу
+    закрывает свой хэндл через kernel32.CloseHandle. Возвращает True при
+    успехе, False — если событие недоступно (первый экземпляр уже закрыт).
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        handle = _kernel32_le.OpenEventW(EVENT_MODIFY_STATE, False, event_name)
+    except Exception:
+        return False
+    if not handle:
+        return False
+    try:
+        _kernel32_le.SetEvent(handle)
+    except Exception:
+        pass
+    finally:
+        try:
+            _kernel32_le.CloseHandle(handle)
+        except Exception:
+            pass
+    return True
+
+
+def check_activate_event(event_handle: Any) -> bool:
+    """
+    Неблокирующая проверка события активации (сборка 13.005).
+
+    Вызывает kernel32.WaitForSingleObject(event_handle, 0) — строгая
+    проверка без ожидания (таймаут 0 мс). Возвращает True, если событие
+    находилось в signaled-состоянии (результат WAIT_OBJECT_0 == 0),
+    иначе False.
+    """
+    if sys.platform != "win32" or not event_handle:
+        return False
+    try:
+        return int(_kernel32_le.WaitForSingleObject(event_handle, 0)) == WAIT_OBJECT_0
+    except Exception:
+        return False
+
+
+def close_activate_event(event_handle: Any) -> None:
+    """Безопасно закрывает хэндл события активации при завершении работы."""
+    if sys.platform != "win32" or not event_handle:
+        return
+    try:
+        _kernel32_le.CloseHandle(event_handle)
+    except Exception:
+        pass
