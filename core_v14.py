@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v14 — модуль ядра (core_v14.py), сборка 14.001.
+LauncherPPK v14 — модуль ядра (core_v14.py), сборка 14.002.
 Содержит модели данных, 18 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
 Сборка 14.001: ядро системы локализации — встроенный эталонный словарь
 BUILTIN_LOCALIZATIONS (ru / en), менеджер LocalizationManager, файл
 localization.json с восстановлением по умолчанию (restore_default_localization()).
+Сборка 14.002: расширенный набор ключей BUILTIN_LOCALIZATIONS для главного
+окна, автодополнение недостающих встроенных ключей в загруженном
+localization.json (_merge_missing_builtin_keys()), настраиваемые надписи
+контекстного меню системного трея (SystemTrayIcon.set_menu_labels()).
 """
 
 import ctypes
@@ -26,7 +30,7 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "14.001"
+APP_VERSION = "14.002"
 APP_RELEASE_DATE = "19.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
@@ -2254,9 +2258,16 @@ class SystemTrayIcon:
         self,
         on_restore: Optional[Callable] = None,
         on_exit: Optional[Callable] = None,
+        menu_open_label: str = "Открыть LauncherPPK",
+        menu_exit_label: str = "Выход",
     ) -> None:
         self.on_restore = on_restore
         self.on_exit = on_exit
+        # Сборка 14.002: локализуемые надписи контекстного меню трея —
+        # обновляются из главного потока через set_menu_labels() при смене
+        # языка интерфейса без перезапуска приложения.
+        self._menu_open_label = menu_open_label
+        self._menu_exit_label = menu_exit_label
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._hwnd: Optional[int] = None
@@ -2266,6 +2277,18 @@ class SystemTrayIcon:
         self._icon_present = False
 
     # ---------- Публичный API ----------
+
+    def set_menu_labels(self, open_label: str, exit_label: str) -> None:
+        """
+        Обновляет надписи пунктов контекстного меню трея (сборка 14.002).
+
+        Вызывается из главного потока Tkinter при смене языка интерфейса;
+        меню перестраивается при следующем показе (ПКМ по иконке трея).
+        """
+        if isinstance(open_label, str) and open_label.strip():
+            self._menu_open_label = open_label
+        if isinstance(exit_label, str) and exit_label.strip():
+            self._menu_exit_label = exit_label
 
     def show(self) -> None:
         """Показывает иконку в трее; при необходимости запускает служебный поток."""
@@ -2367,10 +2390,10 @@ class SystemTrayIcon:
             return
         try:
             _user32.AppendMenuW(
-                menu, MF_STRING, IDM_OPEN, "Открыть LauncherPPK"
+                menu, MF_STRING, IDM_OPEN, self._menu_open_label
             )
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            _user32.AppendMenuW(menu, MF_STRING, IDM_EXIT, "Выход")
+            _user32.AppendMenuW(menu, MF_STRING, IDM_EXIT, self._menu_exit_label)
             # Выделяем пункт по умолчанию (жирный шрифт) штатным API,
             # т.к. MF_DEFAULT в AppendMenuW делает пункт неактивным
             _user32.SetMenuDefaultItem(menu, IDM_OPEN, False)
@@ -2624,11 +2647,18 @@ def _is_long_text_key(key: str) -> bool:
     """
     Определяет, относится ли ключ локализации к длинным текстам.
 
-    Длинными считаются ключи подсказок (префикс "hint."), сообщения диалогов
-    (суффикс ".msg") и ключи из явного списка LONG_TEXT_KEYS — для них
-    действует лимит MAX_LONG_TEXT_LEN, для остальных — MAX_SHORT_TEXT_LEN.
+    Длинными считаются ключи подсказок (префикс "hint."), сообщения
+    (префикс "msg." или суффикс ".msg") и ключи из явного списка
+    LONG_TEXT_KEYS — для них действует лимит MAX_LONG_TEXT_LEN, для
+    остальных — MAX_SHORT_TEXT_LEN. (Сборка 14.002: добавлен префикс
+    "msg." — сообщения уведомлений главного окна.)
     """
-    return key.startswith("hint.") or key.endswith(".msg") or key in LONG_TEXT_KEYS
+    return (
+        key.startswith("hint.")
+        or key.startswith("msg.")
+        or key.endswith(".msg")
+        or key in LONG_TEXT_KEYS
+    )
 
 
 def _clamp_translation(key: str, value: str) -> str:
@@ -2688,6 +2718,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
                 "При уменьшении сетки до {rows}×{cols} назначения кнопок "
                 "за её пределами будут потеряны. Продолжить?"
             ),
+            "grid.shrink.confirm": "Уменьшить",
             # ---- Плитки сетки и контекстное меню ПКМ ----
             "tile.assign": "Назначить",
             "tile.no_name": "Без названия",
@@ -2773,9 +2804,18 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "dlg.export.title": "Экспорт настроек",
             "dlg.import.title": "Импорт настроек",
             "dlg.filetype_json": "Файлы JSON",
+            "dlg.filetype_all": "Все файлы",
             "dlg.export.success": "Настройки успешно экспортированы в файл:\n{path}",
+            "dlg.export.failed": "Не удалось экспортировать настройки.",
             "dlg.import.success": "Настройки успешно импортированы.",
             "dlg.import.failed": "Не удалось импортировать настройки.",
+            "msg.import_autostart_failed": (
+                "Настройки импортированы, но не удалось обновить параметры "
+                "автозапуска:\n{details}"
+            ),
+            "msg.autostart_failed": "Не удалось изменить параметры автозапуска.",
+            "msg.unknown_error": "неизвестная ошибка",
+            "cfg.diag.title": "Диагностика конфигурации",
             # ---- Диалог «О программе» ----
             "dlg.about.title": "О программе",
             "dlg.about.release": "Дата выпуска: {date}",
@@ -2858,6 +2898,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
                 "Shrinking the grid to {rows}×{cols} will lose button "
                 "assignments outside the new grid. Continue?"
             ),
+            "grid.shrink.confirm": "Shrink",
             # ---- Grid tiles and context menu ----
             "tile.assign": "Assign",
             "tile.no_name": "Untitled",
@@ -2943,9 +2984,18 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "dlg.export.title": "Export settings",
             "dlg.import.title": "Import settings",
             "dlg.filetype_json": "JSON files",
+            "dlg.filetype_all": "All files",
             "dlg.export.success": "Settings exported successfully to file:\n{path}",
+            "dlg.export.failed": "Failed to export settings.",
             "dlg.import.success": "Settings imported successfully.",
             "dlg.import.failed": "Failed to import settings.",
+            "msg.import_autostart_failed": (
+                "Settings imported, but failed to update the autostart "
+                "settings:\n{details}"
+            ),
+            "msg.autostart_failed": "Failed to change the autostart settings.",
+            "msg.unknown_error": "unknown error",
+            "cfg.diag.title": "Configuration diagnostics",
             # ---- "About" dialog ----
             "dlg.about.title": "About",
             "dlg.about.release": "Release date: {date}",
@@ -3130,11 +3180,35 @@ class LocalizationManager:
         if DEFAULT_LANGUAGE not in languages and FALLBACK_LANGUAGE not in languages:
             return self._fail("в файле отсутствуют оба базовых словаря (ru и en)")
 
+        # Сборка 14.002: автодополнение недостающих встроенных ключей —
+        # защищает интерфейс от «сырых» ключей tr() при устаревшем
+        # localization.json, созданном до добавления новых ключей.
+        self._merge_missing_builtin_keys(languages)
+
         self.languages = languages
         self.language_names = names
         if self.current not in self.languages:
             self.set_language(self.current)
         return None
+
+    @staticmethod
+    def _merge_missing_builtin_keys(languages: Dict[str, Dict[str, str]]) -> None:
+        """
+        Дополняет языковые блоки, загруженные из файла, встроенными ключами.
+
+        Для каждого языка, присутствующего в BUILTIN_LOCALIZATIONS, в его
+        словарь добавляются недостающие эталонные ключи (с обрезкой по
+        лимитам длины). Существующие значения пользователя НИКОГДА не
+        перезаписываются. Пользовательские языки, отсутствующие во
+        встроенном словаре, не изменяются.
+        """
+        for code, builtin_block in BUILTIN_LOCALIZATIONS.items():
+            strings = languages.get(code)
+            if strings is None:
+                continue
+            for key, value in builtin_block["strings"].items():
+                if key not in strings:
+                    strings[key] = _clamp_translation(key, value)
 
     def _fail(self, reason: str) -> str:
         """Фиксирует ошибку загрузки и подгружает встроенный словарь в память."""

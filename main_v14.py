@@ -14,6 +14,10 @@ LauncherPPK v14 — главный модуль приложения (main_v14.p
 Сборка 14.001: ядро локализации — загрузка localization.json при старте
 и темизированный диалог восстановления стандартной локализации при
 повреждении файла (перевод виджетов подключается в сборках 14.002–14.003).
+Сборка 14.002: перевод главного интерфейса на систему локализации —
+кнопка меню «Настройки ▾» (Settings ▾), подменю «Язык» с мгновенным
+переключением языка без перезапуска, локализованные меню, плитки,
+контекстное меню, трей и уведомления (main.tr()).
 """
 
 import random
@@ -35,6 +39,7 @@ from core_v14 import (
     KIND_FILE,
     LocalizationManager,
     MAX_GRID,
+    MAX_LANGUAGES,
     MIN_GRID,
     THEMES,
     UI_HINTS,
@@ -100,13 +105,25 @@ BTN_RIGHT_PAD = 8
 BUTTON_CONTENT_OVERHEAD = ICON_LEFT_PAD + ICON_SIZE + ICON_TEXT_GAP + BTN_RIGHT_PAD
 
 
-def _raw_slot_label(slot: Dict[str, Any]) -> str:
-    """Возвращает исходный текст кнопки сетки (с пометкой «[Адм.]», если требуется)."""
+def _raw_slot_label(slot: Dict[str, Any], loc: Optional[Any] = None) -> str:
+    """
+    Возвращает исходный текст кнопки сетки (с пометкой «[Адм.]», если требуется).
+
+    Сборка 14.002: при передаче менеджера локализации loc подписи «Назначить»,
+    «Без названия» и пометка «[Адм.]» переводятся через tr(); при loc=None
+    используются русские значения по умолчанию (резервные пути отрисовки).
+    """
+    def _t(key: str, fallback: str) -> str:
+        if loc is None:
+            return fallback
+        text = loc.tr(key)
+        return text if text != key else fallback
+
     if not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY:
-        return "Назначить"
-    raw_label = str(slot.get("label", "")).strip() or "Без названия"
+        return _t("tile.assign", "Назначить")
+    raw_label = str(slot.get("label", "")).strip() or _t("tile.no_name", "Без названия")
     if slot.get("admin"):
-        raw_label = f"{raw_label} [Адм.]"
+        raw_label = f"{raw_label} {_t('tile.admin_suffix', '[Адм.]')}"
     return raw_label
 
 
@@ -356,7 +373,7 @@ class GridTile:
 
 
 class LauncherApp:
-    """Главное окно приложения LauncherPPK v09."""
+    """Главное окно приложения LauncherPPK (ветка v14)."""
 
     def __init__(
         self,
@@ -420,6 +437,10 @@ class LauncherApp:
             on_restore=lambda: self.root.after(0, self._tray_restore),
             on_exit=lambda: self.root.after(0, self._quit_app),
         )
+        # Сборка 14.002: локализованные надписи меню трея на активном языке
+        self.tray.set_menu_labels(
+            self.tr("tray.open"), self.tr("tray.exit")
+        )
 
         self._build_layout()
         self._rebuild_grid()
@@ -476,6 +497,10 @@ class LauncherApp:
     def theme(self) -> Dict[str, str]:
         return THEMES[self.theme_key]
 
+    def tr(self, key: str, **kwargs: Any) -> str:
+        """Переводит ключ локализации активным языком (сборка 14.002)."""
+        return self.localization.tr(key, **kwargs)
+
     def _build_layout(self) -> None:
         # Верхняя панель с кнопкой «Опции ▾»
         self.top_bar = tk.Frame(self.root, padx=8, pady=4)
@@ -487,9 +512,13 @@ class LauncherApp:
         # padx=5 даёт 8 + 1 + 5 = 14 px от левого края окна — ровно линию
         # grid_frame padx=10 + ячейка padx=4. Зона клика сохраняется: ширина
         # кнопки равна ширине текста + 2×5 px паддинга + рамка.
+        # Сборка 14.002: надпись кнопки меню — ключ локализации
+        # («Настройки ▾» в ru / «Settings ▾» в en). Ширина кнопки
+        # пересчитывается автоматически; при смене языка обновляется в
+        # _apply_language() вместе с отступами области подсказок.
         self.options_btn = tk.Menubutton(
             self.top_bar,
-            text="Опции ▾",
+            text=f"{self.tr('menu.settings')} ▾",
             font=FONT_TOP,
             relief="flat",
             bd=1,
@@ -502,32 +531,12 @@ class LauncherApp:
         self.options_menu = tk.Menu(self.options_btn, tearoff=0, font=FONT_TOP)
         self.options_btn.configure(menu=self.options_menu)
 
-        # Подменю «Размер сетки»
-        self.grid_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        # Переменные состояния пунктов меню (создаются один раз и
+        # переживают перестроение меню при смене языка)
         self.grid_var = tk.StringVar(value=f"{self.config['rows']}x{self.config['cols']}")
-        for size in range(MIN_GRID, MAX_GRID + 1):
-            label = f"{size}×{size}"
-            val = f"{size}x{size}"
-            self.grid_menu.add_radiobutton(
-                label=label,
-                variable=self.grid_var,
-                value=val,
-                command=lambda r=size, c=size: self._on_change_grid(r, c),
-            )
-
-        # Подменю «Тема оформления»
-        self.theme_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
         self.theme_var = tk.StringVar(value=self.theme_key)
-        for t_key, t_data in THEMES.items():
-            self.theme_menu.add_radiobutton(
-                label=t_data["title"],
-                variable=self.theme_var,
-                value=t_key,
-                command=lambda k=t_key: self._on_change_theme(k),
-            )
-
-        # Подменю «Windows»: трей, позиция окна и автозапуск
-        self.windows_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        # Сборка 14.002: активный язык интерфейса (радиокнопки подменю «Язык»)
+        self.language_var = tk.StringVar(value=self.localization.current)
         self.minimize_to_tray_var = tk.BooleanVar(
             value=bool(self.config.get("minimize_to_tray", False))
         )
@@ -541,41 +550,10 @@ class LauncherApp:
             value=bool(self.config.get("start_minimized", False))
         )
 
-        self.windows_menu.add_checkbutton(
-            label="Сворачивать и закрывать в трей",
-            variable=self.minimize_to_tray_var,
-            command=self._on_toggle_minimize_to_tray,
-        )
-        self.windows_menu.add_checkbutton(
-            label="Запоминать положение окна",
-            variable=self.remember_window_pos_var,
-            command=self._on_toggle_remember_window_pos,
-        )
-        self.windows_menu.add_separator()
-        self.windows_menu.add_checkbutton(
-            label="Запускать с Windows",
-            variable=self.start_with_windows_var,
-            command=self._on_toggle_start_with_windows,
-        )
-        self.windows_menu.add_checkbutton(
-            label="Запускать свёрнутым",
-            variable=self.start_minimized_var,
-            command=self._on_toggle_start_minimized,
-            state="normal" if self.start_with_windows_var.get() else "disabled",
-        )
-        # Индекс пункта «Запускать свёрнутым» для изменения его состояния
-        self._minimized_item_index = self.windows_menu.index("end")
-
-        self.options_menu.add_cascade(label="Размер сетки", menu=self.grid_menu)
-        self.options_menu.add_cascade(label="Тема оформления", menu=self.theme_menu)
-        self.options_menu.add_cascade(label="Windows", menu=self.windows_menu)
-        self.options_menu.add_separator()
-        self.options_menu.add_command(label="Экспорт настроек...", command=self._on_export_config)
-        self.options_menu.add_command(label="Импорт настроек...", command=self._on_import_config)
-        self.options_menu.add_separator()
-        self.options_menu.add_command(label="О программе", command=self._on_about)
-        self.options_menu.add_separator()
-        self.options_menu.add_command(label="Выход", command=self._quit_app)
+        # Сборка 14.002: сборка меню «Настройки ▾» и всех подменю вынесена
+        # в _build_options_menu() — меню перестраивается на активном языке
+        # при каждой смене языка без перезапуска приложения
+        self._build_options_menu()
 
         # Сборка 13.004: область бегущей строки подсказок справа от «Опции ▾».
         # Нулевая запрошенная ширина (width=0, bd=0, highlightthickness=0)
@@ -605,6 +583,127 @@ class LauncherApp:
 
         # Контекстное меню ПКМ для назначенной кнопки
         self.context_menu = tk.Menu(self.root, tearoff=0, font=FONT_TOP)
+    def _build_options_menu(self) -> None:
+        """
+        Перестраивает меню «Настройки ▾» и все подменю на активном языке.
+
+        Сборка 14.002: метод вызывается при создании окна и при каждой смене
+        языка (мгновенное переключение без перезапуска). Состояния пунктов
+        (grid_var / theme_var / language_var / BooleanVar-флаги «Windows»)
+        сохраняются между перестроениями; подменю создаются заново, поэтому
+        цвета тем применяются в _apply_theme() после перестроения.
+        """
+        self.options_menu.delete(0, "end")
+
+        # Подменю «Размер сетки»
+        self.grid_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        for size in range(MIN_GRID, MAX_GRID + 1):
+            self.grid_menu.add_radiobutton(
+                label=self.tr("grid.size", rows=size, cols=size),
+                variable=self.grid_var,
+                value=f"{size}x{size}",
+                command=lambda r=size, c=size: self._on_change_grid(r, c),
+            )
+
+        # Подменю «Тема оформления»
+        self.theme_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        for t_key in THEMES:
+            self.theme_menu.add_radiobutton(
+                label=self.tr("theme." + t_key),
+                variable=self.theme_var,
+                value=t_key,
+                command=lambda k=t_key: self._on_change_theme(k),
+            )
+
+        # Подменю «Windows»: трей, позиция окна и автозапуск
+        self.windows_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.minimize_to_tray"),
+            variable=self.minimize_to_tray_var,
+            command=self._on_toggle_minimize_to_tray,
+        )
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.remember_pos"),
+            variable=self.remember_window_pos_var,
+            command=self._on_toggle_remember_window_pos,
+        )
+        self.windows_menu.add_separator()
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.start_with_windows"),
+            variable=self.start_with_windows_var,
+            command=self._on_toggle_start_with_windows,
+        )
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.start_minimized"),
+            variable=self.start_minimized_var,
+            command=self._on_toggle_start_minimized,
+        )
+        # Индекс пункта «Запускать свёрнутым» для изменения его состояния
+        self._minimized_item_index = self.windows_menu.index("end")
+        # Восстановление активности пункта после перестроения меню
+        self.windows_menu.entryconfigure(
+            self._minimized_item_index,
+            state="normal" if self.start_with_windows_var.get() else "disabled",
+        )
+
+        # Подменю «Язык» (сборка 14.002): радиокнопки всех валидных языков
+        # из localization.json (не более MAX_LANGUAGES); активный язык
+        # отмечается штатной радиокнопкой Tkinter через language_var.
+        self.language_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        for code in self.localization.available_languages()[:MAX_LANGUAGES]:
+            self.language_menu.add_radiobutton(
+                label=self.localization.get_language_name(code),
+                variable=self.language_var,
+                value=code,
+                command=lambda k=code: self._on_change_language(k),
+            )
+
+        self.options_menu.add_cascade(label=self.tr("menu.grid_size"), menu=self.grid_menu)
+        self.options_menu.add_cascade(label=self.tr("menu.theme"), menu=self.theme_menu)
+        self.options_menu.add_cascade(label=self.tr("menu.windows"), menu=self.windows_menu)
+        self.options_menu.add_cascade(label=self.tr("menu.language"), menu=self.language_menu)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label=self.tr("menu.export"), command=self._on_export_config)
+        self.options_menu.add_command(label=self.tr("menu.import"), command=self._on_import_config)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label=self.tr("menu.about"), command=self._on_about)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label=self.tr("menu.exit"), command=self._quit_app)
+
+    def _on_change_language(self, lang_code: str) -> None:
+        """
+        Переключение языка интерфейса (сборка 14.002).
+
+        Устанавливает язык в LocalizationManager (с fallback-цепочкой
+        «активный → en → ru»), сохраняет его в config.json и мгновенно
+        обновляет весь видимый интерфейс без перезапуска приложения.
+        """
+        actual = self.localization.set_language(lang_code)
+        self.language_var.set(actual)
+        self.config["language"] = actual
+        save_config(self.config)
+        self._apply_language()
+
+    def _apply_language(self, refit_window: bool = True) -> None:
+        """
+        Мгновенное обновление всего интерфейса на активном языке (14.002).
+
+        Перестраивает меню «Настройки ▾», обновляет надпись кнопки меню
+        («Настройки ▾» / «Settings ▾»), локализованные подписи меню трея и
+        плитки сетки: единая ширина кнопок (155–215 px через Font.measure)
+        пересчитывается уже под подписи нового языка. При refit_window окно
+        подгоняется под новую сетку и новую ширину верхней панели — область
+        бегущей строки подсказок автоматически масштабируется
+        (pack fill="x", expand=True), поэтому текст подсказок не наезжает
+        на кнопку меню ни на одном языке.
+        """
+        self.options_btn.configure(text=f"{self.tr('menu.settings')} ▾")
+        self._build_options_menu()
+        # Темизация заново перестроенных подменю + перерисовка плиток
+        self._apply_theme()
+        self.tray.set_menu_labels(self.tr("tray.open"), self.tr("tray.exit"))
+        if refit_window:
+            self._fit_window_to_grid()
 
     def _get_icon(self, icon_key: str, color: str) -> tk.PhotoImage:
         cache_id = f"{icon_key}:{color}"
@@ -673,7 +772,9 @@ class LauncherApp:
             for s in slots
         ]
         raw_labels = [
-            (WARN_PREFIX + _raw_slot_label(s) if bad else _raw_slot_label(s))
+            (WARN_PREFIX + _raw_slot_label(s, self.localization)
+             if bad
+             else _raw_slot_label(s, self.localization))
             for s, bad in zip(slots, unavailable)
         ]
 
@@ -755,6 +856,7 @@ class LauncherApp:
             self.grid_menu,
             self.theme_menu,
             self.windows_menu,
+            self.language_menu,
             self.context_menu,
         ):
             menu.configure(
@@ -873,7 +975,9 @@ class LauncherApp:
         if not warning:
             return
         self._pending_load_warning = None
-        show_warning_dialog(self.root, "Диагностика конфигурации", warning, THEMES[self.theme_key])
+        show_warning_dialog(
+            self.root, self.tr("cfg.diag.title"), warning, THEMES[self.theme_key]
+        )
 
     def _tray_restore(self) -> None:
         """Восстановление окна из трея (вызывается в главном потоке Tkinter)."""
@@ -1144,7 +1248,7 @@ class LauncherApp:
             show_message_dialog(
                 self.root,
                 APP_TITLE,
-                err or "Не удалось изменить параметры автозапуска.",
+                err or self.tr("msg.autostart_failed"),
                 THEMES[self.theme_key],
                 kind="warning",
             )
@@ -1173,7 +1277,7 @@ class LauncherApp:
             show_message_dialog(
                 self.root,
                 APP_TITLE,
-                err or "Не удалось изменить параметры автозапуска.",
+                err or self.tr("msg.autostart_failed"),
                 THEMES[self.theme_key],
                 kind="warning",
             )
@@ -1202,13 +1306,9 @@ class LauncherApp:
         if dropped_count > 0:
             ok = ask_confirm_dialog(
                 parent=self.root,
-                title="Уменьшение сетки",
-                message=(
-                    f"При уменьшении сетки до {new_rows}×{new_cols} "
-                    f"будут удалены назначенные кнопки ({dropped_count} шт.).\n\n"
-                    "Продолжить изменение размера сетки?"
-                ),
-                confirm_text="Уменьшить",
+                title=self.tr("grid.shrink.title"),
+                message=self.tr("grid.shrink.msg", rows=new_rows, cols=new_cols),
+                confirm_text=self.tr("grid.shrink.confirm"),
                 theme_key=self.theme_key,
             )
             if not ok:
@@ -1231,12 +1331,12 @@ class LauncherApp:
         """Экспорт текущей конфигурации в JSON-файл (резервная копия)."""
         target = filedialog.asksaveasfilename(
             parent=self.root,
-            title="Экспорт настроек",
+            title=self.tr("dlg.export.title"),
             defaultextension=".json",
             initialfile="LauncherPPK_backup.json",
             filetypes=[
-                ("Файлы JSON", "*.json"),
-                ("Все файлы", "*.*"),
+                (self.tr("dlg.filetype_json"), "*.json"),
+                (self.tr("dlg.filetype_all"), "*.*"),
             ],
         )
         if not target:
@@ -1247,7 +1347,7 @@ class LauncherApp:
             show_message_dialog(
                 self.root,
                 APP_TITLE,
-                err or "Не удалось экспортировать настройки.",
+                err or self.tr("dlg.export.failed"),
                 THEMES[self.theme_key],
                 kind="warning",
             )
@@ -1256,7 +1356,7 @@ class LauncherApp:
         show_message_dialog(
             self.root,
             APP_TITLE,
-            f"Настройки успешно экспортированы в файл:\n{target}",
+            self.tr("dlg.export.success", path=target),
             THEMES[self.theme_key],
             kind="info",
         )
@@ -1265,10 +1365,10 @@ class LauncherApp:
         """Импорт конфигурации из JSON-файла с полной синхронизацией интерфейса."""
         source = filedialog.askopenfilename(
             parent=self.root,
-            title="Импорт настроек",
+            title=self.tr("dlg.import.title"),
             filetypes=[
-                ("Файлы JSON", "*.json"),
-                ("Все файлы", "*.*"),
+                (self.tr("dlg.filetype_json"), "*.json"),
+                (self.tr("dlg.filetype_all"), "*.*"),
             ],
         )
         if not source:
@@ -1280,7 +1380,7 @@ class LauncherApp:
             show_message_dialog(
                 self.root,
                 APP_TITLE,
-                err or "Не удалось импортировать настройки.",
+                err or self.tr("dlg.import.failed"),
                 THEMES[self.theme_key],
                 kind="warning",
             )
@@ -1301,8 +1401,8 @@ class LauncherApp:
             show_message_dialog(
                 self.root,
                 APP_TITLE,
-                "Настройки импортированы, но не удалось обновить параметры автозапуска:\n"
-                + (reg_err or "неизвестная ошибка"),
+                self.tr("msg.import_autostart_failed",
+                        details=reg_err or self.tr("msg.unknown_error")),
                 THEMES[self.theme_key],
                 kind="warning",
             )
@@ -1316,6 +1416,17 @@ class LauncherApp:
             self._minimized_item_index,
             state="normal" if enabled else "disabled",
         )
+
+        # Сборка 14.002: язык интерфейса из импортированного конфига.
+        # Если импортирован валидный язык, применяем его; иначе оставляем
+        # текущий (set_language() сохраняет активный язык при невалидном коде).
+        imported_language = imported_cfg.get("language")
+        if isinstance(imported_language, str) and imported_language.strip():
+            before = self.localization.current
+            self.localization.set_language(imported_language)
+            if self.localization.current != before:
+                self.language_var.set(self.localization.current)
+                self._apply_language(refit_window=False)
 
         # Обновление пункта размера сетки, сетки, темы и позиции окна
         self.grid_var.set(f"{self.config['rows']}x{self.config['cols']}")
@@ -1381,12 +1492,9 @@ class LauncherApp:
             target = str(slot.get("target", "")).strip().strip('"').strip("'")
             go_edit = ask_confirm_dialog(
                 parent=self.root,
-                title="Путь недоступен",
-                message=(
-                    f"Файл или программа не найдена по пути:\n{target}\n\n"
-                    "Открыть окно назначения кнопки для исправления?"
-                ),
-                confirm_text="Изменить",
+                title=self.tr("dlg.path_unavailable.title"),
+                message=self.tr("dlg.path_unavailable.msg", path=target),
+                confirm_text=self.tr("dlg.edit"),
                 theme_key=self.theme_key,
             )
             if go_edit:
@@ -1408,20 +1516,14 @@ class LauncherApp:
             if status is False or status is None:
                 target = raw_target.strip().strip('"').strip("'")
                 if status is False:
-                    message = (
-                        f"Сетевой файл или папка не найдены по пути:\n{target}\n\n"
-                        "Открыть окно назначения кнопки для исправления?"
-                    )
+                    message = self.tr("dlg.net_unavailable.msg", path=target)
                 else:
-                    message = (
-                        f"Сетевой ресурс не отвечает (превышено время ожидания):\n{target}\n\n"
-                        "Открыть окно назначения кнопки для исправления?"
-                    )
+                    message = self.tr("dlg.net_timeout.msg", path=target)
                 go_edit = ask_confirm_dialog(
                     parent=self.root,
-                    title="Сетевой путь недоступен",
+                    title=self.tr("dlg.net_unavailable.title"),
                     message=message,
-                    confirm_text="Изменить",
+                    confirm_text=self.tr("dlg.edit"),
                     theme_key=self.theme_key,
                 )
                 if go_edit:
@@ -1626,12 +1728,12 @@ class LauncherApp:
 
         self.context_menu.delete(0, "end")
         self.context_menu.add_command(
-            label="Изменить назначение...",
+            label=self.tr("ctx.change"),
             command=lambda i=index: self._open_assign_dialog(i, initial_slot=self.config["slots"][i]),
         )
         self.context_menu.add_separator()
         self.context_menu.add_command(
-            label="Сбросить назначение...",
+            label=self.tr("ctx.reset"),
             command=lambda i=index: self._confirm_reset_slot(i),
         )
         try:
@@ -1655,12 +1757,15 @@ class LauncherApp:
 
     def _confirm_reset_slot(self, index: int) -> None:
         slot = self.config["slots"][index]
-        title_name = str(slot.get("label", "")).strip() or "выбранной кнопки"
+        title_name = (
+            str(slot.get("label", "")).strip()
+            or self.tr("dlg.reset.default_name")
+        )
         ok = ask_confirm_dialog(
             parent=self.root,
-            title="Сброс назначения",
-            message=f"Очистить назначение кнопки «{title_name}»?",
-            confirm_text="Сбросить",
+            title=self.tr("dlg.reset.title"),
+            message=self.tr("dlg.reset.msg", name=title_name),
+            confirm_text=self.tr("dlg.reset.confirm"),
             theme_key=self.theme_key,
         )
         if ok:
