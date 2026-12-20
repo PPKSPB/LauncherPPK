@@ -5,6 +5,11 @@ build/
 dist/
 *.spec
 config.json
+config.json.bak
+localization.json
+localization.json.bak
+LauncherPPK_backup.json
+*.pyc
 Old_versions/
 Prompt.txt
 SuperVisor_Prompt*.txt
