@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v15 — главный модуль приложения (main_v15.py), сборка 15.002.
+LauncherPPK v16 — главный модуль приложения (main_v16.py), сборка 16.001.
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
@@ -25,6 +25,9 @@ LauncherPPK v15 — главный модуль приложения (main_v15.p
 Сборка 15.002: работа с core_v15 и dialogs_v15 — 25 встроенных
 системных служб Windows; пункт «Об этой службе» (ctx.about_service)
 в контекстном меню ПКМ плитки для слотов типа KIND_SERVICE.
+Сборка 16.001: переключение на core_v16 и dialogs_v16 — разделённые
+пути для портативного EXE (APP_DIR для config.json/localization.json
+и export/import, get_resource_dir() для assets/launcher.ico).
 """
 
 import random
@@ -34,7 +37,7 @@ from tkinter import filedialog
 from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
 
-from core_v15 import (
+from core_v16 import (
     APP_DIR,
     APP_TITLE,
     APP_VERSION,
@@ -82,7 +85,7 @@ from core_v15 import (
     signal_existing_instance,
     validate_window_position,
 )
-from dialogs_v15 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
+from dialogs_v16 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)

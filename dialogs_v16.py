@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v15 — модуль диалоговых окон (dialogs_v15.py), сборка 15.007.
+LauncherPPK v16 — модуль диалоговых окон (dialogs_v16.py), сборка 16.001.
 Содержит:
 - модальные диалоги с кнопкой «Отмена» строго крайней справа;
 - кастомный выпадающий список выбора действия с защитой от координат (0, 0),
@@ -33,7 +33,7 @@ import webbrowser
 from tkinter import filedialog
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from core_v15 import (
+from core_v16 import (
     APP_AUTHOR,
     APP_LICENSE,
     APP_NAME,
@@ -1132,7 +1132,7 @@ class AssignDialog:
     def _validate_args_or_warn(self) -> Tuple[bool, str]:
         """
         Сборка 12.005: проверяет строку аргументов запуска (validate_launch_args
-        из core_v15). При ошибке показывает темизированное окно «Некорректные
+        из core_v16). При ошибке показывает темизированное окно «Некорректные
         аргументы», возвращает фокус в поле аргументов и не даёт закрыть диалог.
         Правила модальных окон сохраняются: Esc закрывает только окно
         предупреждения, AssignDialog остаётся открытым.
@@ -1308,7 +1308,7 @@ def show_message_dialog(
         parent — родительское окно;
         title  — заголовок диалога;
         message — текст сообщения (переносы строк сохраняются);
-        theme  — словарь темы оформления из core_v15.THEMES;
+        theme  — словарь темы оформления из core_v16.THEMES;
         kind   — тип сообщения: "warning" (кнопка «Закрыть», по умолчанию)
                  или "info" (кнопка «ОК»).
         localization — сборка 15.002: активный менеджер локализации для

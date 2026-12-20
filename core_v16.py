@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v15 — модуль ядра (core_v15.py), сборка 15.007.
+LauncherPPK v16 — модуль ядра (core_v16.py), сборка 16.002 (публичная версия 1.0.0-beta.1).
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -47,7 +47,7 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "15.007"
+APP_VERSION = "1.0.0-beta.1"
 APP_RELEASE_DATE = "20.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
@@ -64,17 +64,10 @@ def get_app_icon_path() -> Optional[str]:
 
     Проверяет существование файла, ненулевой размер и корректный заголовок ICO.
     При любом несоответствии возвращает None — приложение продолжит работу
-    со стандартной иконкой Tkinter. С учётом sys.frozen / sys._MEIPASS
-    на случай будущей сборки в EXE.
+    со стандартной иконкой Tkinter. Путь ищется через get_resource_dir():
+    sys._MEIPASS при сборке PyInstaller --onefile, иначе каталог приложения.
     """
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        base_dir = meipass
-    elif getattr(sys, "frozen", False):
-        base_dir = os.path.dirname(sys.executable)
-    else:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-    icon_path = os.path.join(base_dir, APP_ICON_REL_PATH)
+    icon_path = os.path.join(get_resource_dir(), APP_ICON_REL_PATH)
     if not os.path.isfile(icon_path):
         return None
     if os.path.getsize(icon_path) <= 0:
@@ -421,10 +414,31 @@ THEMES: Dict[str, Dict[str, str]] = {
 
 
 def get_base_dir() -> str:
-    """Возвращает каталог расположения исполняемого скрипта или EXE."""
+    """
+    Возвращает каталог расположения исполняемого скрипта или EXE.
+
+    Для EXE-сборки (sys.frozen) — каталог рядом с LauncherPPK.exe
+    (os.path.realpath(sys.executable)), чтобы config.json,
+    localization.json и резервные копии .bak создавались строго рядом
+    с исполняемым файлом, а не во временной папке _MEIPASS.
+    """
     if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
+        return os.path.dirname(os.path.realpath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_resource_dir() -> str:
+    """
+    Возвращает каталог встроенных ресурсов (Сборка 16.001).
+
+    При сборке PyInstaller --onefile ресурсы (assets/launcher.ico)
+    распаковываются во временный каталог sys._MEIPASS; при запуске
+    из исходников возвращается каталог приложения (get_base_dir()).
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return meipass
+    return get_base_dir()
 
 
 # Сборка 14.004: папка программы (папка лаунчера) как константа —
@@ -2159,8 +2173,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v15.py, расположенному рядом с core_v15.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v15.py")
+    """Возвращает путь к main_v16.py, расположенному рядом с core_v16.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v16.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:
@@ -2168,11 +2182,11 @@ def build_autostart_command(minimized: bool = False) -> str:
     Формирует строку запуска для автозагрузки Windows.
 
     Для EXE-сборки (sys.frozen) используется только путь к исполняемому файлу,
-    иначе — путь к python и main_v13.py. При minimized=True добавляется
+    иначе — путь к python и main_v16.py. При minimized=True добавляется
     аргумент « --minimized».
     """
     if getattr(sys, "frozen", False):
-        cmd = f'"{sys.executable}"'
+        cmd = f'"{os.path.realpath(sys.executable)}"'
     else:
         cmd = f'"{sys.executable}" "{os.path.abspath(_get_main_script_path())}"'
     if minimized:
