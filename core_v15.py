@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v14 — модуль ядра (core_v14.py), сборка 14.003.
-Содержит модели данных, 18 встроенных служб Windows 10/11, темы оформления,
+LauncherPPK v15 — модуль ядра (core_v15.py), сборка 15.007.
+Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
 Сборка 14.001: ядро системы локализации — встроенный эталонный словарь
@@ -15,6 +15,18 @@ localization.json (_merge_missing_builtin_keys()), настраиваемые н
 (dlg.assign.*), локализованные названия встроенных утилит Windows
 (service.*), локализованные подсказки UI_HINTS (hint.*) и хелперы
 get_ui_hint_texts() / get_service_name() с резервным русским словарём.
+Сборка 15.004: финальная полировка ветки v15 — повышение APP_VERSION
+(изменения интерфейса отменены в сборке 15.006).
+Сборка 15.005: UX-полировка выпадающего списка в диалоге «Назначение
+кнопки» — живой футер с локализованным описанием службы
+(get_service_description()) при наведении на пункт списка.
+Сборка 15.006: финальная чистка UX — удалены кнопка «?» и контейнер
+selector_row из диалога «Назначение кнопки» (справка «Об этой службе»
+доступна в контекстном меню ПКМ); фон футера выпадающего списка —
+btn_empty_bg для чёткого визуального отделения от строк в теме «Ночь».
+Сборка 15.007: локализованные подсказки для пунктов «URL» и «Обзор»
+ключи service_desc.url / service_desc.file в BUILTIN_LOCALIZATIONS —
+живой футер выпадающего списка заполняется на всех 27 пунктах.
 """
 
 import ctypes
@@ -35,7 +47,7 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "14.004"
+APP_VERSION = "15.007"
 APP_RELEASE_DATE = "20.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
@@ -97,7 +109,7 @@ BUTTON_LABEL_WARN_LEN = 34
 # в верхней панели главного окна (модуль main).
 UI_HINTS: Tuple[str, ...] = (
     "Перетащите кнопку зажатой ЛКМ на другую ячейку сетки, чтобы поменять их местами.",
-    "ПКМ по кнопке — изменить или сбросить её назначение.",
+    "ПКМ по кнопке — справка о службе, изменение или сброс её назначения.",
     "Размер сетки меняется от 2×2 до 5×5 — назначения кнопок сохраняются.",
     "Темы «Стандартная Windows», «День» и «Ночь» переключаются в меню «Опции ▾».",
     "Экспорт настроек сохраняет назначения кнопок в резервный файл.",
@@ -256,6 +268,62 @@ SERVICES: List[Dict[str, Any]] = [
         "args": "",
         "admin": False,
         "icon": "cleanmgr",
+    },
+    {
+        "id": "powercfg",
+        "name": "Электропитание",
+        "cmd": "powercfg.cpl",
+        "args": "",
+        "admin": False,
+        "icon": "power",
+    },
+    {
+        "id": "mmsys",
+        "name": "Устройства звука",
+        "cmd": "mmsys.cpl",
+        "args": "",
+        "admin": False,
+        "icon": "sound",
+    },
+    {
+        "id": "rstrui",
+        "name": "Восстановление системы",
+        "cmd": "rstrui.exe",
+        "args": "",
+        "admin": False,
+        "icon": "restore",
+    },
+    {
+        "id": "firewall",
+        "name": "Брандмауэр Windows",
+        "cmd": "wf.msc",
+        "args": "",
+        "admin": False,
+        "icon": "shield",
+    },
+    {
+        "id": "netplwiz",
+        "name": "Учётные записи",
+        "cmd": "netplwiz.exe",
+        "args": "",
+        "admin": False,
+        "icon": "users",
+    },
+    {
+        "id": "sysdm",
+        "name": "Свойства системы",
+        "cmd": "sysdm.cpl",
+        "args": "",
+        "admin": False,
+        "icon": "sysprops",
+    },
+    {
+        "id": "desk",
+        "name": "Параметры экрана",
+        "cmd": "ms-settings:display",
+        "args": "",
+        "admin": False,
+        "icon": "display",
     },
 ]
 
@@ -1329,7 +1397,7 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
     # Передача .cpl непосредственно в ShellExecuteW на некоторых сборках
     # Windows 10 завершается ошибкой 31 (неверная функция).
     target_lower = expanded_target.lower()
-    if target_lower in ("ncpa.cpl", "appwiz.cpl"):
+    if target_lower.endswith(".cpl"):
         launch_args = (expanded_target + (" " + launch_args if launch_args else "")).strip()
         expanded_target = "control.exe"
 
@@ -1905,6 +1973,153 @@ _ICON_PATTERNS: Dict[str, List[str]] = {
         "..................",
         "..................",
     ],
+    # Сборка 15.001: батарея электропитания.
+    "power": [
+        "..................",
+        "....########......",
+        "....#......#......",
+        "....#..##..#......",
+        "....#..##..#......",
+        "....#......#......",
+        "....#......#......",
+        "....#......#......",
+        "....########......",
+        "......####........",
+        "......####........",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 15.001: динамик с волнами звука.
+    "sound": [
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        ".........##..#....",
+        "....####..#..#....",
+        "....####.#...#....",
+        "....####.#...#....",
+        "....####..#..#....",
+        ".........##..#....",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 15.001: круговая стрелка восстановления.
+    "restore": [
+        "..................",
+        "..................",
+        "....######........",
+        "...#......#.......",
+        "..#...##....#.....",
+        "..#...##....#.....",
+        "..#........##.....",
+        "..#.......#.......",
+        "...#.....##.......",
+        "....#####.........",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 15.001: щит с галочкой (брандмауэр).
+    "shield": [
+        "..................",
+        "....########......",
+        "...#........#.....",
+        "...#....#.....#...",
+        "...#...###.....#..",
+        "...#..###.........",
+        "...#.###..........",
+        "...####...........",
+        "....##............",
+        "....#.............",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 15.001: две учётные записи.
+    "users": [
+        "..................",
+        "..####....####....",
+        "..#..#....#..#....",
+        "..####....####....",
+        "...##......##.....",
+        "..................",
+        ".######..######...",
+        ".#....#..#....#...",
+        ".#....#..#....#...",
+        ".######..######...",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 15.001: монитор со шестерёнкой (свойства системы).
+    "sysprops": [
+        "..................",
+        "..############....",
+        "..#..........#....",
+        "..#...####...#....",
+        "..#..#....#..#....",
+        "..#..#....#..#....",
+        "..#...####...#....",
+        "..#..........#....",
+        "..############....",
+        "........##........",
+        "......######......",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
+    # Сборка 15.001: монитор с стрелками (параметры экрана).
+    "display": [
+        "..................",
+        "..############....",
+        "..#..........#....",
+        "..#....##....#....",
+        "..#...####...#....",
+        "..#....##....#....",
+        "..#..........#....",
+        "..############....",
+        "........##........",
+        "......######......",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+        "..................",
+    ],
 }
 
 
@@ -1944,8 +2159,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v14.py, расположенному рядом с core_v14.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v14.py")
+    """Возвращает путь к main_v15.py, расположенному рядом с core_v15.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v15.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:
@@ -2728,6 +2943,7 @@ def _is_long_text_key(key: str) -> bool:
     return (
         key.startswith("hint.")
         or key.startswith("msg.")
+        or key.startswith("service_desc.")
         or key.endswith(".msg")
         or key in LONG_TEXT_KEYS
     )
@@ -2805,6 +3021,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "tile.warn_prefix": "[!] ",
             "ctx.change": "Изменить назначение...",
             "ctx.reset": "Сбросить назначение...",
+            "ctx.about_service": "Об этой службе",
             # ---- Системный трей ----
             "tray.open": "Открыть LauncherPPK",
             "tray.exit": "Выход",
@@ -2941,9 +3158,45 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "service.taskschd": "Планировщик заданий",
             "service.resmon": "Монитор ресурсов",
             "service.cleanmgr": "Очистка диска",
+            "service.powercfg": "Электропитание",
+            "service.mmsys": "Устройства звука",
+            "service.rstrui": "Восстановление системы",
+            "service.firewall": "Брандмауэр Windows",
+            "service.netplwiz": "Учётные записи",
+            "service.sysdm": "Свойства системы",
+            "service.desk": "Параметры экрана",
+            # ---- Описания служб (сборка 15.001) ----
+            "service_desc.devmgmt": "Просмотр и настройка оборудования ПК, обновление, откат или отключение драйверов устройств.",
+            "service_desc.control": "Классическая панель управления Windows для доступа к системным настройкам и апплетам.",
+            "service_desc.ncpa": "Настройка сетевых адаптеров Wi-Fi и Ethernet, IP-адресов, DNS и параметров подключения.",
+            "service_desc.cmd": "Консоль командной строки Windows для выполнения системных команд и пакетных скриптов.",
+            "service_desc.regedit": "Просмотр и редактирование системного реестра Windows (требуется осторожность).",
+            "service_desc.search": "Открытие встроенного поиска файлов и папок в Проводнике Windows.",
+            "service_desc.startup": "Папка автозагрузки текущего пользователя: ярлыки отсюда запускаются при входе в систему.",
+            "service_desc.msinfo": "Подробная сводка об оборудовании, версии BIOS, драйверах и конфигурации Windows.",
+            "service_desc.taskmgr": "Мониторинг нагрузки на процессор, память и диск, завершение зависших программ и автозагрузка.",
+            "service_desc.services": "Управление фоновыми службами Windows: запуск, остановка и выбор типа запуска.",
+            "service_desc.diskmgmt": "Управление разделами жёстких дисков и SSD, форматирование и назначение букв томов.",
+            "service_desc.eventvwr": "Журналы событий Windows для диагностики ошибок системы, драйверов и приложений.",
+            "service_desc.winver": "Отображение точной версии, номера сборки и редакции установленной Windows.",
+            "service_desc.appwiz": "Классический список установленных классических программ для их удаления или изменения.",
+            "service_desc.msconfig": "Настройка параметров загрузки Windows (включая Безопасный режим) и системных служб при старте.",
+            "service_desc.taskschd": "Создание и управление задачами, запускаемыми автоматически по расписанию или событию.",
+            "service_desc.resmon": "Детальный мониторинг активности процессора, памяти, диска и сети в реальном времени.",
+            "service_desc.cleanmgr": "Очистка диска от временных файлов, кэша обновлений и содержимого корзины.",
+            "service_desc.powercfg": "Схемы электропитания, таймер отключения экрана и сна, настройки кнопок питания.",
+            "service_desc.mmsys": "Настройка устройств воспроизведения и записи звука, уровней микрофона и форматов аудио.",
+            "service_desc.rstrui": "Откат системных файлов и настроек Windows к ранее созданной точке восстановления.",
+            "service_desc.firewall": "Настройка правил входящих и исходящих подключений программ и портов в брандмауэре.",
+            "service_desc.netplwiz": "Управление учётными записями пользователей, паролями, правами и автовходом в систему.",
+            "service_desc.sysdm": "Имя компьютера, переменные среды (PATH), виртуальная память (файл подкачки) и защита системы.",
+            "service_desc.desk": "Разрешение экрана, масштаб интерфейса, частота обновления и настройка нескольких мониторов.",
+            # Сборка 15.007: подсказки для спецпунктов списка «URL» и «Обзор»
+            "service_desc.url": "Открытие указанной веб-ссылки в браузере по умолчанию.",
+            "service_desc.file": "Запуск выбранной программы, скрипта, документа или медиафайла.",
             # ---- 7 подсказок UI_HINTS ----
             "hint.drag": "Перетащите кнопку зажатой ЛКМ на другую ячейку сетки, чтобы поменять их местами.",
-            "hint.context": "ПКМ по кнопке — изменить или сбросить её назначение.",
+            "hint.context": "ПКМ по кнопке — справка о службе, изменение или сброс её назначения.",
             "hint.grid": "Размер сетки меняется от 2×2 до 5×5 — назначения кнопок сохраняются.",
             "hint.themes": "Темы «Стандартная Windows», «День» и «Ночь» переключаются в меню «Настройки ▾».",
             "hint.export": "Экспорт настроек сохраняет назначения кнопок в резервный файл.",
@@ -2995,6 +3248,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "tile.warn_prefix": "[!] ",
             "ctx.change": "Change assignment...",
             "ctx.reset": "Reset assignment...",
+            "ctx.about_service": "About this service",
             # ---- System tray ----
             "tray.open": "Open LauncherPPK",
             "tray.exit": "Exit",
@@ -3131,9 +3385,45 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "service.taskschd": "Task Scheduler",
             "service.resmon": "Resource Monitor",
             "service.cleanmgr": "Disk Cleanup",
+            "service.powercfg": "Power Options",
+            "service.mmsys": "Sound Devices",
+            "service.rstrui": "System Restore",
+            "service.firewall": "Windows Firewall",
+            "service.netplwiz": "User Accounts",
+            "service.sysdm": "System Properties",
+            "service.desk": "Display Settings",
+            # ---- Service descriptions (build 15.001) ----
+            "service_desc.devmgmt": "View and manage PC hardware, update, roll back, or disable device drivers.",
+            "service_desc.control": "Classic Windows Control Panel for accessing legacy system settings and applets.",
+            "service_desc.ncpa": "Configure Wi-Fi and Ethernet network adapters, IP addresses, DNS, and connections.",
+            "service_desc.cmd": "Windows Command Prompt console for running system commands and batch scripts.",
+            "service_desc.regedit": "View and edit the Windows system registry (use with caution).",
+            "service_desc.search": "Open built-in Windows File Explorer search for files and folders.",
+            "service_desc.startup": "Current user Startup folder: shortcuts placed here launch at sign-in.",
+            "service_desc.msinfo": "Detailed summary of hardware, BIOS version, drivers, and Windows configuration.",
+            "service_desc.taskmgr": "Monitor CPU, memory, and disk usage, end unresponsive apps, and manage startup items.",
+            "service_desc.services": "Manage Windows background services: start, stop, and change startup types.",
+            "service_desc.diskmgmt": "Manage hard drive and SSD partitions, format volumes, and assign drive letters.",
+            "service_desc.eventvwr": "Windows event logs for troubleshooting system, driver, and application errors.",
+            "service_desc.winver": "Display the exact version, build number, and edition of installed Windows.",
+            "service_desc.appwiz": "Classic list of installed desktop programs to uninstall, repair, or change them.",
+            "service_desc.msconfig": "Configure Windows boot options (including Safe Mode) and startup system services.",
+            "service_desc.taskschd": "Create and manage tasks that run automatically on a schedule or event.",
+            "service_desc.resmon": "Detailed real-time monitoring of CPU, memory, disk, and network activity.",
+            "service_desc.cleanmgr": "Free up disk space by removing temporary files, update cache, and Recycle Bin items.",
+            "service_desc.powercfg": "Power plans, display and sleep timeouts, and power button action settings.",
+            "service_desc.mmsys": "Configure playback and recording audio devices, microphone levels, and sound formats.",
+            "service_desc.rstrui": "Roll back Windows system files and settings to a previous restore point.",
+            "service_desc.firewall": "Configure inbound and outbound firewall rules for programs and network ports.",
+            "service_desc.netplwiz": "Manage user accounts, passwords, administrator rights, and automatic sign-in.",
+            "service_desc.sysdm": "Computer name, environment variables (PATH), virtual memory (page file), and System Protection.",
+            "service_desc.desk": "Screen resolution, UI scaling, refresh rate, and multiple monitor configuration.",
+            # Build 15.007: hints for the special "URL" and "Browse" list items
+            "service_desc.url": "Open the specified web link in your default browser.",
+            "service_desc.file": "Launch a selected program, script, document, or media file.",
             # ---- 7 UI_HINTS tips ----
             "hint.drag": "Drag a button with the left mouse button to another grid cell to swap them.",
-            "hint.context": "Right-click a button to change or reset its assignment.",
+            "hint.context": "Right-click a button for service info, or to change or reset its assignment.",
             "hint.grid": "The grid size ranges from 2×2 to 5×5 — button assignments are kept.",
             "hint.themes": "Themes «Standard Windows», «Day» and «Night» are switched in the «Settings ▾» menu.",
             "hint.export": "Export settings saves button assignments to a backup file.",
@@ -3444,6 +3734,18 @@ def get_service_name(service_id: str, localization: Optional[LocalizationManager
         return text
     svc = SERVICES_BY_ID.get(service_id)
     return str(svc["name"]) if svc else service_id
+
+
+def get_service_description(service_id: str, localization: Optional[LocalizationManager] = None) -> str:
+    """Возвращает локализованное описание встроенной системной утилиты."""
+    key = f"service_desc.{service_id}"
+    if localization is not None:
+        text = localization.tr(key)
+        if text != key:
+            return text
+    ru_strings = BUILTIN_LOCALIZATIONS[DEFAULT_LANGUAGE]["strings"]
+    text = ru_strings.get(key)
+    return text if isinstance(text, str) else ""
 
 
 # Встроенные варианты пометки «запуск от имени администратора»:

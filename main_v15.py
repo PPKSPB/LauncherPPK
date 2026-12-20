@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v14 — главный модуль приложения (main_v14.py), сборка 14.003.
+LauncherPPK v15 — главный модуль приложения (main_v15.py), сборка 15.002.
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
@@ -20,8 +20,11 @@ LauncherPPK v14 — главный модуль приложения (main_v14.p
 контекстное меню, трей и уведомления (main.tr()).
 Сборка 14.003: перевод всех модальных диалогов (dialogs_v14) на
 систему локализации, локализованные подсказки бегущей строки
-(get_ui_hint_texts) и локализованные названия 18 встроенных системных
+(get_ui_hint_texts) и локализованные названия встроенных системных
 утилит Windows на плитках сетки.
+Сборка 15.002: работа с core_v15 и dialogs_v15 — 25 встроенных
+системных служб Windows; пункт «Об этой службе» (ctx.about_service)
+в контекстном меню ПКМ плитки для слотов типа KIND_SERVICE.
 """
 
 import random
@@ -31,7 +34,7 @@ from tkinter import filedialog
 from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
 
-from core_v14 import (
+from core_v15 import (
     APP_DIR,
     APP_TITLE,
     APP_VERSION,
@@ -42,6 +45,7 @@ from core_v14 import (
     ICON_SIZE,
     KIND_EMPTY,
     KIND_FILE,
+    KIND_SERVICE,
     LocalizationManager,
     MAX_GRID,
     MAX_LANGUAGES,
@@ -57,6 +61,7 @@ from core_v14 import (
     create_activate_event,
     detect_system_language,
     get_assigned_service_ids,
+    get_service_description,
     get_service_name,
     get_slot_icon_key,
     get_ui_hint_texts,
@@ -77,7 +82,7 @@ from core_v14 import (
     signal_existing_instance,
     validate_window_position,
 )
-from dialogs_v14 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
+from dialogs_v15 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
@@ -1825,6 +1830,14 @@ class LauncherApp:
             return
 
         self.context_menu.delete(0, "end")
+        # Сборка 15.002: для встроенных служб — пункт «Об этой службе»
+        # первым пунктом меню, затем разделитель и обычные пункты.
+        if slot.get("kind", "") == KIND_SERVICE:
+            self.context_menu.add_command(
+                label=self.tr("ctx.about_service"),
+                command=lambda i=index: self._show_service_info(self.config["slots"][i]),
+            )
+            self.context_menu.add_separator()
         self.context_menu.add_command(
             label=self.tr("ctx.change"),
             command=lambda i=index: self._open_assign_dialog(i, initial_slot=self.config["slots"][i]),
@@ -1838,6 +1851,25 @@ class LauncherApp:
             self.context_menu.tk_popup(x_root, y_root)
         finally:
             self.context_menu.grab_release()
+
+    def _show_service_info(self, slot: Dict[str, Any]) -> None:
+        """
+        Сборка 15.002: темизированное модальное окно «Об этой службе».
+
+        Показывает локализованное название и описание встроенной
+        системной службы Windows вместо системного messagebox.
+        """
+        service_id = str(slot.get("service_id", ""))
+        name = get_service_name(service_id, self.localization)
+        description = get_service_description(service_id, self.localization)
+        show_message_dialog(
+            self.root,
+            name,
+            description,
+            THEMES[self.theme_key],
+            kind="info",
+            localization=self.localization,
+        )
 
     def _open_assign_dialog(self, index: int, initial_slot: Optional[Dict[str, Any]]) -> None:
         assigned = get_assigned_service_ids(self.config["slots"], exclude_index=index)

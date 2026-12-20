@@ -1,18 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v14 — модуль диалоговых окон (dialogs_v14.py), сборка 14.003.
+LauncherPPK v15 — модуль диалоговых окон (dialogs_v15.py), сборка 15.007.
 Содержит:
 - модальные диалоги с кнопкой «Отмена» строго крайней справа;
 - кастомный выпадающий список выбора действия с защитой от координат (0, 0),
   открытием вверх у нижнего края экрана и послойным закрытием по Esc;
-- диалог «Назначение кнопки» (18 встроенных служб Windows 10/11, URL,
+- диалог «Назначение кнопки» (25 встроенных служб Windows 10/11, URL,
   Обзор файла, редактируемое название кнопки, аргументы запуска,
   запуск от имени администратора);
 - диалоги «Сброс назначения» и «Уменьшение сетки».
-Сборка 14.003: все модальные диалоги переведены на систему локализации —
+Сборка 15.002: все модальные диалоги переведены на систему локализации —
 тексты берутся через активный LocalizationManager (параметр localization)
 с безопасным fallback на эталонную русскую локализацию, когда менеджер
 не передан; названия встроенных утилит локализованы (ключи service.*).
+Сборка 15.004: финальная полировка ветки v15 (изменения интерфейса
+отменены в сборке 15.006).
+Сборка 15.005: внизу списка добавлен живой футер — локализованное
+описание службы (get_service_description()) при наведении курсора на
+пункт списка.
+Сборка 15.006: финальная чистка UX — кнопка «?» и контейнер selector_row
+удалены (справка «Об этой службе» доступна в контекстном меню ПКМ),
+выпадающий список снова на всю ширину диалога; фон футера — btn_empty_bg
+(контрастен popup_bg во всех темах, в том числе «Ночь»).
+Сборка 15.007: живой футер показывает локализованные подсказки
+(service_desc.url / service_desc.file) для пунктов «URL» и «Обзор» —
+футер заполнен на всех 27 пунктах выпадающего списка.
 """
 
 import os
@@ -21,7 +33,7 @@ import webbrowser
 from tkinter import filedialog
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from core_v14 import (
+from core_v15 import (
     APP_AUTHOR,
     APP_LICENSE,
     APP_NAME,
@@ -42,6 +54,7 @@ from core_v14 import (
     derive_file_label,
     derive_url_label,
     get_app_icon_path,
+    get_service_description,
     get_service_name,
     is_default_service_label,
     is_slot_target_available,
@@ -58,6 +71,8 @@ CHOICE_FILE = "__file__"
 
 FONT_UI = ("Segoe UI", 9)
 FONT_UI_BOLD = ("Segoe UI", 9, "bold")
+# Сборка 15.005: компактный шрифт футера описаний в выпадающем списке
+FONT_UI_SMALL = ("Segoe UI", 8)
 
 # Цвет предупреждающего счётчика символов и подсказки при длинном
 # названии кнопки (тёмно-оранжевый/янтарный, читаем во всех трёх темах)
@@ -66,7 +81,7 @@ LABEL_WARN_FG = "#C2410C"
 
 def _make_tr(localization: Optional[LocalizationManager]) -> Callable[[str, str], str]:
     """
-    Сборка 14.003: возвращает безопасную функцию перевода tr(key, fallback).
+    Сборка 15.002: возвращает безопасную функцию перевода tr(key, fallback).
 
     При переданном LocalizationManager переводится через tr() с fallback-
     цепочкой «активный язык → en → ru → сам ключ»; если ключ отсутствует
@@ -150,9 +165,12 @@ class CustomDropdownPopup:
         theme: Dict[str, str],
         on_select: Callable[[str], None],
         on_close: Callable[[], None],
+        localization: Optional[LocalizationManager] = None,
     ) -> None:
         self.parent = parent_dialog
         self.anchor = anchor_widget
+        # Сборка 15.006: менеджер локализации для футера описаний
+        self.localization = localization
         self.items = items
         self.selected_key = selected_key
         self.theme = theme
@@ -168,9 +186,47 @@ class CustomDropdownPopup:
         inner = tk.Frame(self.popup, bg=theme["popup_bg"])
         inner.pack(fill="both", expand=True)
 
-        # Прокручиваемая область (на случай компактного экрана)
+        # Сборка 15.006: горизонтальный разделитель (1 px) и компактный
+        # футер живого описания службы внизу списка. Пакуются первыми
+        # (side="bottom"), чтобы прокручиваемый список располагался
+        # строго над футером. Фон футера — btn_empty_bg: он контрастно
+        # отличается от popup_bg во всех трёх темах (в «Ночи» #252629
+        # против #2B2D30), футер чётко отделяется от списка строк.
+        footer_h = 48
+        footer_bg = theme.get("btn_empty_bg", theme["popup_bg"])
+        footer_sep = tk.Frame(inner, height=1, bg=theme["border"])
+        footer_sep.pack(side="bottom", fill="x")
+        self.footer_box = tk.Frame(inner, bg=footer_bg, height=footer_h)
+        self.footer_box.pack(side="bottom", fill="x")
+        self.footer_box.pack_propagate(False)
+        self.footer_var = tk.StringVar(value="")
+        # Сборка 15.006: цвет текста футера — fg для тёмного фона (чёткий
+        # контраст в теме «Ночь»), fg_muted для светлых тем.
+        try:
+            _footer_r = int(footer_bg[1:3], 16)
+            footer_fg = theme["fg"] if _footer_r < 128 else theme.get("fg_muted", theme["fg"])
+        except (ValueError, IndexError):
+            footer_fg = theme["fg"]
+        self.footer_lbl = tk.Label(
+            self.footer_box,
+            textvariable=self.footer_var,
+            font=FONT_UI_SMALL,
+            fg=footer_fg,
+            bg=footer_bg,
+            anchor="nw",
+            justify="left",
+            padx=8,
+            pady=5,
+            wraplength=280,
+        )
+        self.footer_lbl.pack(fill="both", expand=True)
+
+        # Прокручиваемая область: не более 12 строк и не более 45% экрана
         max_visible = min(len(items), 12)
         row_h = 25
+        screen_h = parent_dialog.winfo_screenheight()
+        max_by_screen = max(3, int(screen_h * 0.45) // row_h)
+        max_visible = min(max_visible, max_by_screen)
         list_h = max_visible * row_h
 
         self.canvas = tk.Canvas(
@@ -223,7 +279,8 @@ class CustomDropdownPopup:
             self.row_labels.append((lbl, item))
 
             if not disabled:
-                lbl.bind("<Enter>", lambda e, w=lbl: w.configure(bg=self.theme["popup_hover"]))
+                # Сборка 15.005: подсветка строки + живое обновление футера
+                lbl.bind("<Enter>", lambda e, w=lbl, k=key: self._on_row_enter(w, k))
                 lbl.bind(
                     "<Leave>",
                     lambda e, w=lbl, k=key: w.configure(
@@ -236,18 +293,28 @@ class CustomDropdownPopup:
         self.popup.update_idletasks()
 
         # Расчёт ширины и высоты после layout
+        # Сборка 15.006: ширина берётся по самому полю выпадающего списка
+        # (оно снова на всю ширину диалога — контейнер selector_row и
+        # кнопка «?» удалены).
         anchor_w = max(self.anchor.winfo_width(), 280)
         sb_w = self.scrollbar.winfo_reqwidth() if len(items) > max_visible else 0
         content_w = max(anchor_w - 2, self.list_frame.winfo_reqwidth() + sb_w)
         self.canvas.configure(width=content_w - sb_w)
         self.canvas.itemconfigure(self._win_id, width=content_w - sb_w)
+        # Сборка 15.005: перенос строк футера по фактической ширине списка
+        try:
+            self.footer_lbl.configure(wraplength=max(content_w - 16, 120))
+        except tk.TclError:
+            pass
         self.list_frame.update_idletasks()
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
         total_w = content_w + 2
-        total_h = self.list_frame.winfo_reqheight() + 2
+        # Сборка 15.005: высота футера (48 px) и разделителя (1 px) учтена,
+        # чтобы список вместе с футером не выходил за пределы экрана
+        total_h = self.list_frame.winfo_reqheight() + 2 + 1 + footer_h
         if len(items) > max_visible:
-            total_h = list_h + 2
+            total_h = list_h + 2 + 1 + footer_h
 
         ax = self.anchor.winfo_rootx()
         ay = self.anchor.winfo_rooty()
@@ -276,6 +343,32 @@ class CustomDropdownPopup:
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self._click_bind_id = self.parent.bind("<Button-1>", self._on_parent_click, add="+")
         self._conf_bind_id = self.parent.bind("<Configure>", self._on_parent_move, add="+")
+
+        # Сборка 15.005: при открытии списка сразу показываем описание
+        # текущего выделенного пункта в футере
+        self._update_footer(self.selected_key)
+
+    def _on_row_enter(self, widget: tk.Label, key: str) -> None:
+        """Сборка 15.005: подсветка пункта списка и живое обновление футера."""
+        widget.configure(bg=self.theme["popup_hover"])
+        self._update_footer(key)
+
+    def _update_footer(self, key: str) -> None:
+        """Сборка 15.007: футер с локализованным описанием.
+
+        Для встроенных системных служб (SERVICES_BY_ID) показывает
+        get_service_description(service_id); для пунктов «URL» и
+        «Обзор» — подсказки service_desc.url / service_desc.file.
+        Футер заполнен на всех 27 пунктах списка.
+        """
+        if key == CHOICE_URL:
+            self.footer_var.set(get_service_description("url", self.localization))
+        elif key == CHOICE_FILE:
+            self.footer_var.set(get_service_description("file", self.localization))
+        elif key in SERVICES_BY_ID:
+            self.footer_var.set(get_service_description(key, self.localization))
+        else:
+            self.footer_var.set("")
 
     def _on_mousewheel(self, event: tk.Event) -> str:
         delta = -1 if event.delta > 0 else 1
@@ -326,8 +419,8 @@ class CustomDropdownPopup:
 
 class AssignDialog:
     """
-    Модальный диалог «Назначение кнопки» (v09).
-    Поддерживает 14 служб Windows, ввод URL и выбор программы/файла через Обзор,
+    Модальный диалог «Назначение кнопки» (v15).
+    Поддерживает 25 служб Windows, ввод URL и выбор программы/файла через Обзор,
     а также редактирование названия кнопки, аргументов запуска и флага UAC.
     """
 
@@ -344,7 +437,7 @@ class AssignDialog:
         self.assigned_service_ids = assigned_service_ids
         self.result: Optional[Dict[str, Any]] = None
         self.dropdown: Optional[CustomDropdownPopup] = None
-        # Сборка 14.003: функция перевода диалога на активный язык
+        # Сборка 15.002: функция перевода диалога на активный язык
         # (при localization=None — эталонная русская локализация)
         self._tr = _make_tr(localization)
         # Сохранённый менеджер локализации — для локализованных названий
@@ -391,6 +484,8 @@ class AssignDialog:
             anchor="w",
         ).pack(fill="x", pady=(0, 4))
 
+        # Сборка 15.006: поле выпадающего списка снова на всю ширину
+        # диалога — контейнер selector_row и кнопка «?» удалены.
         self.selector_frame = tk.Frame(
             self.win,
             bg=t["border"],
@@ -697,7 +792,7 @@ class AssignDialog:
                 sid = slot["service_id"]
                 self._apply_choice(sid, preserve_existing=True)
                 self._updating_fields = True
-                # Сборка 14.003: если сохранённое название пусто или совпадает
+                # Сборка 15.002: если сохранённое название пусто или совпадает
                 # с одним из встроенных переводов утилиты, поле показывает
                 # локализованное имя на активном языке, а флаг ручного
                 # редактирования не устанавливается — при сохранении такое
@@ -752,6 +847,8 @@ class AssignDialog:
             theme=self.theme,
             on_select=self._on_dropdown_selected,
             on_close=self._on_dropdown_closed,
+            # Сборка 15.006: локализация для футера описаний служб
+            localization=self._localization,
         )
         return "break"
 
@@ -963,7 +1060,7 @@ class AssignDialog:
                 # Сборка 12.004: темизированное окно «Файл не найден» вместо
                 # системного окна предупреждения Tkinter; Esc закрывает только его,
                 # AssignDialog остаётся открытым.
-                # Сборка 14.003: текст берётся из локализации (плейсхолдер
+                # Сборка 15.002: текст берётся из локализации (плейсхолдер
                 # "{path}" подставляется через .format); русская резервная
                 # копия использует позиционный плейсхолдер {0}.
                 file_not_found_title = self._tr("dlg.file_not_found.title", "Файл не найден")
@@ -1011,7 +1108,7 @@ class AssignDialog:
             args_ok, err_msg = self._validate_args_or_warn()
             if not args_ok:
                 return
-            # Сборка 14.003: если название кнопки совпадает с одним из
+            # Сборка 15.002: если название кнопки совпадает с одним из
             # встроенных переводов утилиты (service.* на ru/en), label не
             # сохраняем — плитка всегда показывает локализованное имя на
             # активном языке; произвольное имя пользователя сохраняется
@@ -1035,7 +1132,7 @@ class AssignDialog:
     def _validate_args_or_warn(self) -> Tuple[bool, str]:
         """
         Сборка 12.005: проверяет строку аргументов запуска (validate_launch_args
-        из core_v14). При ошибке показывает темизированное окно «Некорректные
+        из core_v15). При ошибке показывает темизированное окно «Некорректные
         аргументы», возвращает фокус в поле аргументов и не даёт закрыть диалог.
         Правила модальных окон сохраняются: Esc закрывает только окно
         предупреждения, AssignDialog остаётся открытым.
@@ -1043,7 +1140,7 @@ class AssignDialog:
         raw_args = self.args_var.get().strip()
         args_ok, err_msg = validate_launch_args(raw_args)
         if not args_ok:
-            # Сборка 14.003: локализованный заголовок и текст ошибки
+            # Сборка 15.002: локализованный заголовок и текст ошибки
             # (validate_launch_args возвращает русские сообщения — при
             # доступном ключе локализации используется перевод)
             warn_title = self._tr("dlg.bad_args.title", "Некорректные аргументы")
@@ -1096,7 +1193,7 @@ def ask_confirm_dialog(
     Универсальный модальный диалог подтверждения («Сброс назначения», «Уменьшение сетки»).
     Кнопка «Отмена» всегда располагается самой правой, Esc эквивалентен «Отмена».
 
-    Сборка 14.003: активный менеджер локализации localization переводит кнопку
+    Сборка 15.002: активный менеджер локализации localization переводит кнопку
     «Отмена» через tr("dlg.cancel") (при None — по-русски). Текст кнопки
     подтверждения передаётся вызывающей стороной уже локализованным.
     """
@@ -1211,10 +1308,10 @@ def show_message_dialog(
         parent — родительское окно;
         title  — заголовок диалога;
         message — текст сообщения (переносы строк сохраняются);
-        theme  — словарь темы оформления из core_v14.THEMES;
+        theme  — словарь темы оформления из core_v15.THEMES;
         kind   — тип сообщения: "warning" (кнопка «Закрыть», по умолчанию)
                  или "info" (кнопка «ОК»).
-        localization — сборка 14.003: активный менеджер локализации для
+        localization — сборка 15.002: активный менеджер локализации для
                  перевода кнопки «Закрыть» / «ОК» (при None — по-русски).
     """
     tr_msg = _make_tr(localization)
@@ -1317,7 +1414,7 @@ def show_about_dialog(
     закрывают окно. Ссылка на сайт кликабельна и открывается в браузере
     по умолчанию через webbrowser.open.
 
-    Сборка 14.003: все тексты диалога переводятся через активный
+    Сборка 15.002: все тексты диалога переводятся через активный
     LocalizationManager (при localization=None — эталонная русская
     локализация).
     """
