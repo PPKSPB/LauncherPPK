@@ -32,6 +32,7 @@ from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
 
 from core_v14 import (
+    APP_DIR,
     APP_TITLE,
     APP_VERSION,
     BUILTIN_LOCALIZATIONS,
@@ -54,6 +55,7 @@ from core_v14 import (
     check_activate_event,
     close_activate_event,
     create_activate_event,
+    detect_system_language,
     get_assigned_service_ids,
     get_service_name,
     get_slot_icon_key,
@@ -435,7 +437,14 @@ class LauncherApp:
         self.localization: LocalizationManager = (
             localization if localization is not None else LocalizationManager()
         )
-        self.localization.set_language(str(self.config.get("language", DEFAULT_LANGUAGE)))
+        # Сборка 14.004: первый запуск — если в загруженном config.json нет
+        # валидного языка, язык интерфейса определяется по языковым
+        # настройкам ОС (detect_system_language()) и сразу сохраняется в конфиг.
+        raw_language = self.config.get("language")
+        if not isinstance(raw_language, str) or not raw_language.strip():
+            self.config["language"] = detect_system_language()
+            save_config(self.config)
+        self.localization.set_language(str(self.config["language"]))
         self.icon_cache: Dict[str, tk.PhotoImage] = {}
         self.tiles: List[GridTile] = []
         # Шрифт-измеритель для расчёта ширины кнопок по текстам подписей
@@ -685,6 +694,13 @@ class LauncherApp:
                 value=code,
                 command=lambda k=code: self._on_change_language(k),
             )
+        # Сборка 14.004: после списка языков — разделитель и пункт
+        # «Добавить свой…» (памятка о добавлении языков через localization.json).
+        self.language_menu.add_separator()
+        self.language_menu.add_command(
+            label=self.tr("menu.language_add_custom"),
+            command=self._on_add_custom_language,
+        )
 
         self.options_menu.add_cascade(label=self.tr("menu.grid_size"), menu=self.grid_menu)
         self.options_menu.add_cascade(label=self.tr("menu.theme"), menu=self.theme_menu)
@@ -711,6 +727,24 @@ class LauncherApp:
         self.config["language"] = actual
         save_config(self.config)
         self._apply_language()
+
+    def _on_add_custom_language(self) -> None:
+        """
+        Сборка 14.004: памятка о добавлении своего языка.
+
+        Открывает темизированный диалог с подсказкой про файл
+        localization.json в папке программы. Кнопка «Закрыть» (ключ
+        «dlg.close») — самая правая; закрытие по Esc/Enter и крестику
+        обеспечивает сам show_message_dialog().
+        """
+        show_message_dialog(
+            self.root,
+            self.tr("dlg.custom_lang.title"),
+            self.tr("dlg.custom_lang.message"),
+            THEMES[self.theme_key],
+            kind="warning",
+            localization=self.localization,
+        )
 
     def _apply_language(self, refit_window: bool = True) -> None:
         """
@@ -1388,6 +1422,7 @@ class LauncherApp:
             title=self.tr("dlg.export.title"),
             defaultextension=".json",
             initialfile="LauncherPPK_backup.json",
+            initialdir=str(APP_DIR),
             filetypes=[
                 (self.tr("dlg.filetype_json"), "*.json"),
                 (self.tr("dlg.filetype_all"), "*.*"),
@@ -1422,6 +1457,7 @@ class LauncherApp:
         source = filedialog.askopenfilename(
             parent=self.root,
             title=self.tr("dlg.import.title"),
+            initialdir=str(APP_DIR),
             filetypes=[
                 (self.tr("dlg.filetype_json"), "*.json"),
                 (self.tr("dlg.filetype_all"), "*.*"),

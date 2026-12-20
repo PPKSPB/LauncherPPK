@@ -20,6 +20,7 @@ get_ui_hint_texts() / get_service_name() с резервным русским с
 import ctypes
 import datetime
 import json
+import locale
 import os
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "14.003"
+APP_VERSION = "14.004"
 APP_RELEASE_DATE = "20.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
@@ -358,6 +359,11 @@ def get_base_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+# Сборка 14.004: папка программы (папка лаунчера) как константа —
+# используется диалогами экспорта/импорта в качестве стартовой папки.
+APP_DIR = get_base_dir()
+
+
 def get_config_path() -> str:
     """Возвращает полный путь к config.json рядом с приложением."""
     return os.path.join(get_base_dir(), CONFIG_FILENAME)
@@ -559,7 +565,8 @@ def default_config() -> Dict[str, Any]:
         "window_y": None,
         "start_with_windows": False,
         "start_minimized": False,
-        "language": DEFAULT_LANGUAGE,
+        # Сборка 14.004: язык по умолчанию определяется по языку ОС
+        "language": detect_system_language(),
     }
 
 
@@ -718,10 +725,13 @@ def _normalize_config_data(data: Dict[str, Any]) -> Dict[str, Any]:
     start_minimized = bool(data.get("start_minimized", False)) and start_with_windows
 
     # Сборка 14.001: язык интерфейса. Валидация при загрузке конфига:
-    # принимается только непустая строка, иначе — язык по умолчанию "ru".
-    language = data.get("language", DEFAULT_LANGUAGE)
+    # принимается только непустая строка.
+    # Сборка 14.004: если валидного поля "language" нет (первый запуск),
+    # язык по умолчанию определяется по языковым настройкам ОС
+    # (detect_system_language()).
+    language = data.get("language")
     if not isinstance(language, str) or not language.strip():
-        language = DEFAULT_LANGUAGE
+        language = detect_system_language()
     language = language.strip()
 
     raw_slots = data.get("slots", [])
@@ -2634,6 +2644,29 @@ LOCALIZATION_BACKUP_FILENAME = "localization.json.bak"
 DEFAULT_LANGUAGE = "ru"
 FALLBACK_LANGUAGE = "en"
 
+
+def detect_system_language() -> str:
+    """
+    Сборка 14.004: определяет язык интерфейса по настройкам ОС.
+
+    Сначала выполняется попытка ctypes.windll.kernel32.GetUserDefaultUILanguage()
+    (основной идентификатор русского языка — 0x19; базовый язык определяется
+    маской LANGID & 0x3FF). При сбое вызова резерв — locale.getlocale().
+    Если базовый язык ОС русский, возвращается "ru", иначе — "en".
+    """
+    try:
+        langid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+        return "ru" if (langid & 0x3FF) == 0x19 else "en"
+    except Exception:
+        pass
+    try:
+        loc_name = locale.getlocale()[0] or ""
+        if loc_name.lower().startswith("ru"):
+            return "ru"
+    except Exception:
+        pass
+    return "en"
+
 # Максимальное количество языковых блоков в localization.json (включая встроенные)
 MAX_LANGUAGES = 16
 
@@ -2643,10 +2676,42 @@ MAX_LANGUAGES = 16
 MAX_SHORT_TEXT_LEN = 48
 MAX_LONG_TEXT_LEN = 240
 
+# Сборка 14.004: служебная памятка о добавлении своего языка. Добавляется
+# на верхний уровень localization.json под ключом "_help" (массив строк;
+# загрузчик игнорирует все ключи верхнего уровня, начинающиеся с "_").
+LOCALIZATION_HELP: List[str] = [
+    "=== Как добавить свой язык в LauncherPPK ===",
+    "1. Откройте файл localization.json в папке программы и скопируйте "
+    "любой языковой блок (например, \"en\").",
+    "2. Задайте новый уникальный код языка из 2-8 символов: например, "
+    "\"de\", \"fr\", \"es\", \"uk\", \"kk\" или \"zh\".",
+    "3. Поле \"name\" (language_name) — отображаемое имя языка в меню "
+    "«Язык»; максимум 48 символов.",
+    "4. Поле \"strings\" — переводы интерфейса: короткие строки до 48 "
+    "символов, длинные (ключи hint.*, *.msg) до 240 символов.",
+    "5. Всего в localization.json может быть до 16 языков. Ключи, "
+    "начинающиеся с \"_\", являются служебными и игнорируются.",
+    "6. После изменений перезапустите LauncherPPK.",
+    "",
+    "=== How to add a custom language ===",
+    "1. Open the localization.json file in the program folder and copy "
+    "any language block (for example, \"en\").",
+    "2. Set a new unique language code of 2-8 characters, e.g.: \"de\", "
+    "\"fr\", \"es\", \"uk\", \"kk\" or \"zh\".",
+    "3. The \"name\" field (language_name) is the language display name "
+    "in the Language menu; maximum 48 characters.",
+    "4. The \"strings\" field holds UI translations: short texts up to 48 "
+    "characters, long ones (hint.*, *.msg keys) up to 240 characters.",
+    "5. localization.json supports up to 16 languages. Keys starting "
+    "with \"_\" are service entries and are ignored.",
+    "6. Restart LauncherPPK after editing.",
+]
+
 # Ключи с длинными значениями, дополнительно попавшие под MAX_LONG_TEXT_LEN
 # помимо общего правила «hint.*» и «*.msg»
 LONG_TEXT_KEYS: Tuple[str, ...] = (
     "loc.restored",
+    "dlg.custom_lang.message",
 )
 
 
@@ -2702,6 +2767,13 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             # ---- Верхнее меню («Настройки» вместо «Опции») ----
             "menu.settings": "Настройки",
             "menu.language": "Язык",
+            # ---- Сборка 14.004: свой язык ----
+            "menu.language_add_custom": "Добавить свой…",
+            "dlg.custom_lang.title": "Пользовательский язык",
+            "dlg.custom_lang.message": (
+                "Смотрите файл localization.json в папке программы, "
+                "чтобы добавить свой язык."
+            ),
             "menu.grid_size": "Размер сетки",
             "menu.theme": "Тема оформления",
             "menu.windows": "Windows",
@@ -2885,6 +2957,13 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             # ---- Top menu ("Settings") ----
             "menu.settings": "Settings",
             "menu.language": "Language",
+            # ---- Build 14.004: custom language ----
+            "menu.language_add_custom": "Add custom…",
+            "dlg.custom_lang.title": "Custom language",
+            "dlg.custom_lang.message": (
+                "See the localization.json file in the program folder "
+                "to add your own language."
+            ),
             "menu.grid_size": "Grid size",
             "menu.theme": "Theme",
             "menu.windows": "Windows",
@@ -3077,7 +3156,9 @@ def build_default_localization_payload() -> Dict[str, Any]:
     Возвращает копию структуры {"<код>": {"name": ..., "strings": {...}}} —
     запись выполняется в UTF-8 с ensure_ascii=False и indent=2.
     """
-    payload: Dict[str, Any] = {}
+    # Сборка 14.004: служебный ключ "_help" верхнего уровня (памятка о
+    # добавлении своего языка); загрузчик игнорирует ключи, начинающиеся "_"
+    payload: Dict[str, Any] = {"_help": list(LOCALIZATION_HELP)}
     for code, block in BUILTIN_LOCALIZATIONS.items():
         payload[code] = {
             "name": block["name"],
@@ -3261,6 +3342,10 @@ class LocalizationManager:
             if len(languages) >= MAX_LANGUAGES:
                 break
             if not isinstance(code, str) or not (2 <= len(code) <= 8):
+                continue
+            # Сборка 14.004: служебные ключи верхнего уровня (начинаются с "_",
+            # например "_help") не считаются языками и не вызывают ошибок
+            if code.startswith("_"):
                 continue
             if not isinstance(block, dict):
                 continue
