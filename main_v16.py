@@ -30,6 +30,7 @@ LauncherPPK v16 — главный модуль приложения (main_v16.p
 и export/import, get_resource_dir() для assets/launcher.ico).
 """
 
+import os
 import random
 import sys
 import tkinter as tk
@@ -63,6 +64,7 @@ from core_v16 import (
     close_activate_event,
     create_activate_event,
     detect_system_language,
+    extract_native_icon,
     get_assigned_service_ids,
     get_service_description,
     get_service_name,
@@ -291,7 +293,7 @@ class GridTile:
         self.inner.pack()
 
         self.icon_lbl = tk.Label(self.inner, bd=0, cursor="hand2")
-        self.icon_lbl.pack(side="left", padx=(10, 8))
+        self.icon_lbl.pack(side="left", padx=(10, 8), pady=(4, 0))
 
         self.text_lbl = tk.Label(
             self.inner,
@@ -454,6 +456,9 @@ class LauncherApp:
             save_config(self.config)
         self.localization.set_language(str(self.config["language"]))
         self.icon_cache: Dict[str, tk.PhotoImage] = {}
+        # Нормализованные пути файлов, для которых не удалось извлечь
+        # родную иконку Windows (чтобы не повторять дорогие попытки)
+        self._failed_native_icons: set = set()
         self.tiles: List[GridTile] = []
         # Шрифт-измеритель для расчёта ширины кнопок по текстам подписей
         self._label_font = tkfont.Font(font=FONT_BTN)
@@ -795,6 +800,31 @@ class LauncherApp:
             self.icon_cache[cache_id] = img
         return img
 
+    def _get_slot_icon(self, slot: Dict[str, Any], fallback_color: str) -> tk.PhotoImage:
+        """
+        Возвращает иконку для слота: для файловых слотов (KIND_FILE)
+        пытается извлечь родную иконку Windows из файла или ярлыка
+        через extract_native_icon() с кэшированием по нормализованному
+        пути в icon_cache (ключ "native:<путь>"). Пути, для которых
+        извлечение не удалось, запоминаются в _failed_native_icons,
+        чтобы не повторять дорогие попытки. В остальных случаях возвращает
+        стандартную программную иконку (_get_icon).
+        """
+        if isinstance(slot, dict) and slot.get("kind") == KIND_FILE:
+            raw_target = str(slot.get("target", "")).strip()
+            if raw_target:
+                norm_target = os.path.expandvars(raw_target).strip().lower()
+                native_key = f"native:{norm_target}"
+                if native_key in self.icon_cache:
+                    return self.icon_cache[native_key]
+                if norm_target not in self._failed_native_icons:
+                    native_img = extract_native_icon(self.root, raw_target, ICON_SIZE)
+                    if native_img is not None:
+                        self.icon_cache[native_key] = native_img
+                        return native_img
+                    self._failed_native_icons.add(norm_target)
+        return self._get_icon(get_slot_icon_key(slot), fallback_color)
+
     def _rebuild_grid(self) -> None:
         for child in self.grid_frame.winfo_children():
             child.destroy()
@@ -961,12 +991,11 @@ class LauncherApp:
             slot = slots[idx] if idx < len(slots) else make_empty_slot()
             is_empty = not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY
             unavailable = bool(unavailable_flags[idx]) if idx < len(unavailable_flags) else False
-            icon_key = get_slot_icon_key(slot)
             if unavailable:
                 icon_color = t["fg_error"]
             else:
                 icon_color = t["fg_muted"] if is_empty else t["accent"]
-            icon_img = self._get_icon(icon_key, icon_color)
+            icon_img = self._get_slot_icon(slot, icon_color)
             layout = {
                 "width": metrics["width"],
                 "height": metrics["height"],
@@ -1702,7 +1731,7 @@ class LauncherApp:
         outer.pack(padx=1, pady=1)
         inner = tk.Frame(outer, bg=t["popup_bg"])
         inner.pack(padx=1, pady=1)
-        icon_img = self._get_icon(get_slot_icon_key(slot), t["fg"])
+        icon_img = self._get_slot_icon(slot, t["fg"])
         icon_lbl = tk.Label(inner, image=icon_img, bg=t["popup_bg"], bd=0)
         icon_lbl.pack(side="left", padx=(8, 6), pady=4)
         # Сборка 14.003: локализованное имя службы на активном языке

@@ -35,12 +35,14 @@ import json
 import locale
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import tkinter as tk
 import webbrowser
 import winreg
+import zlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -1274,107 +1276,6 @@ def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
     return False, "Неподдерживаемый тип назначения."
 
 
-def _resolve_windows_shortcut(shortcut_path: str) -> Tuple[str, str, str]:
-    """Возвращает (путь к цели, аргументы ярлыка, рабочую папку) через COM IShellLink."""
-    if os.name != "nt":
-        raise OSError("Ярлыки Windows поддерживаются только в Windows.")
-
-    from ctypes import wintypes
-
-    CLSID_SHELL_LINK = ctypes.c_ubyte * 16
-    clsid = CLSID_SHELL_LINK(
-        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
-    )
-    # GUID IShellLinkW: 000214F9-0000-0000-C000-000000000046
-    iid_shell_link = CLSID_SHELL_LINK(
-        0xF9, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
-    )
-    # GUID IPersistFile: 0000010B-0000-0000-C000-000000000046
-    iid_persist_file = CLSID_SHELL_LINK(
-        0x0B, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
-    )
-
-    ole32 = ctypes.OleDLL("ole32")
-    ole32.CoInitializeEx.argtypes = (ctypes.c_void_p, wintypes.DWORD)
-    ole32.CoInitializeEx.restype = ctypes.c_long
-    ole32.CoCreateInstance.argtypes = (
-        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
-    )
-    ole32.CoCreateInstance.restype = ctypes.c_long
-    ole32.CoUninitialize.argtypes = ()
-    ole32.CoUninitialize.restype = None
-
-    hr_init = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
-    initialized = hr_init in (0, 1)
-    shell_link = ctypes.c_void_p()
-    persist = ctypes.c_void_p()
-    try:
-        if hr_init < 0 and hr_init != -2147417850:  # RPC_E_CHANGED_MODE
-            raise OSError("Не удалось инициализировать COM (0x%08X)." % (hr_init & 0xFFFFFFFF))
-        hr = ole32.CoCreateInstance(
-            ctypes.byref(clsid), None, 1, ctypes.byref(iid_shell_link),
-            ctypes.byref(shell_link)
-        )
-        if hr < 0:
-            raise OSError("Не удалось открыть ярлык (0x%08X)." % (hr & 0xFFFFFFFF))
-
-        def vtable_function(pointer, index, restype, argtypes):
-            vtable = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-            return ctypes.WINFUNCTYPE(restype, *argtypes)(vtable[index])
-
-        query_interface = vtable_function(
-            shell_link, 0, ctypes.c_long,
-            (ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
-        )
-        hr = query_interface(shell_link, ctypes.byref(iid_persist_file), ctypes.byref(persist))
-        if hr < 0:
-            raise OSError("Не удалось прочитать ярлык (0x%08X)." % (hr & 0xFFFFFFFF))
-
-        load = vtable_function(
-            persist, 5, ctypes.c_long,
-            (ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD)
-        )
-        hr = load(persist, shortcut_path, 0)
-        if hr < 0:
-            raise OSError("Не удалось загрузить ярлык (0x%08X)." % (hr & 0xFFFFFFFF))
-
-        get_path = vtable_function(
-            shell_link, 3, ctypes.c_long,
-            (ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
-        )
-        get_arguments = vtable_function(
-            shell_link, 5, ctypes.c_long,
-            (ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int)
-        )
-        get_working_dir = vtable_function(
-            shell_link, 6, ctypes.c_long,
-            (ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int)
-        )
-
-        target_buf = ctypes.create_unicode_buffer(32768)
-        args_buf = ctypes.create_unicode_buffer(32768)
-        work_buf = ctypes.create_unicode_buffer(32768)
-        hr = get_path(shell_link, target_buf, len(target_buf), None, 0)
-        if hr < 0 or not target_buf.value:
-            raise OSError("В ярлыке не указан исполняемый файл.")
-        get_arguments(shell_link, args_buf, len(args_buf))
-        get_working_dir(shell_link, work_buf, len(work_buf))
-        return target_buf.value, args_buf.value, work_buf.value
-    finally:
-        if persist:
-            release = vtable_function(persist, 2, ctypes.c_ulong, (ctypes.c_void_p,))
-            release(persist)
-        if shell_link:
-            release = vtable_function(shell_link, 2, ctypes.c_ulong, (ctypes.c_void_p,))
-            release(shell_link)
-        if initialized:
-            ole32.CoUninitialize()
-
-
 def _windows_launch_error_message(code: int, target: str) -> str:
     """
     Сборка 12.005: понятные русские сообщения для кодов ошибок запуска
@@ -1419,31 +1320,21 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
     target_exists = os.path.isfile(expanded_target)
     if target_exists:
         work_dir = os.path.dirname(os.path.abspath(expanded_target)) or None
-
-    # Для ярлыков .lnk извлекаем фактическую цель. Это позволяет запускать
-    # консольные приложения отдельно от консоли LauncherPPK и глушить их вывод.
-    if os.name == "nt" and expanded_target.lower().endswith(".lnk") and target_exists:
-        try:
-            shortcut_target, shortcut_args, shortcut_work_dir = _resolve_windows_shortcut(expanded_target)
-            expanded_target = os.path.expandvars(shortcut_target).strip()
-            if shortcut_args:
-                launch_args = (shortcut_args + (" " + launch_args if launch_args else "")).strip()
-            if shortcut_work_dir:
-                work_dir = os.path.expandvars(shortcut_work_dir)
-            elif os.path.isfile(expanded_target):
-                work_dir = os.path.dirname(os.path.abspath(expanded_target)) or None
-            target_exists = os.path.isfile(expanded_target)
-        except Exception as exc:
-            return False, f"Не удалось обработать ярлык Windows:\n{exc}"
+    # Ярлыки .lnk: передаём lpDirectory=None в ShellExecuteW, чтобы Windows
+    # строго применила родную «Рабочую папку» (Start in), сохранённую внутри
+    # самого ярлыка, а не папку, где лежит ярлык.
+    if target_lower.endswith(".lnk"):
+        work_dir = None
 
     if os.name == "nt":
-        # Локальные EXE запускаем отдельным отсоединённым процессом.
-        # Это не позволяет консольному выводу сторонних приложений (например,
-        # диагностическим сообщениям CPU-Z) попадать в консоль LauncherPPK.
-        # Для runas оставляем ShellExecuteW, поскольку именно он вызывает UAC.
+        # Локальные EXE запускаем с флагом CREATE_NEW_CONSOLE: это изолирует
+        # консольные программы (например, Far Manager) в собственном окне консоли
+        # с валидным экранным буфером и не даёт их выводу попадать в консоль
+        # LauncherPPK. Для runas оставляем ShellExecuteW, поскольку именно он
+        # вызывает UAC.
         if target_exists and expanded_target.lower().endswith(".exe") and not run_admin:
             try:
-                creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                creation_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
                 creation_flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
                 command_line = expanded_target
                 if launch_args:
@@ -1452,9 +1343,6 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
                     command_line,
                     executable=expanded_target,
                     cwd=work_dir,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
                     creationflags=creation_flags,
                     close_fds=True,
                 )
@@ -1511,6 +1399,9 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
 
         verb = "runas" if run_admin else "open"
         try:
+            # Ярлыки .lnk запускаются напрямую через ShellExecuteW (без
+            # распаковки в .exe), чтобы Windows применила сохранённые в
+            # ярлыке параметры окна и консоли (размер, шрифт, позиция).
             # use_last_error=True позволяет отличить отмену UAC (1223)
             # от настоящего отказа в доступе (5).
             shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -2147,6 +2038,267 @@ def build_icon(master: tk.Misc, icon_key: str, color: str) -> tk.PhotoImage:
             if row[x] == "#":
                 img.put(color, (x, y))
     return img
+
+
+def extract_native_icon(master: tk.Misc, target_path: str, size: int = ICON_SIZE) -> Optional[tk.PhotoImage]:
+    """
+    Извлекает системную иконку файла или ярлыка Windows (маленькая, 16x16)
+    и возвращает её как tk.PhotoImage, упакованную в PNG в памяти.
+
+    Использует только стандартную библиотеку: ctypes (shell32.SHGetFileInfoW,
+    gdi32.CreateDIBSection, user32.DrawIconEx), struct и zlib (сборка PNG: IHDR,
+    IDAT, IEND). Пиксели отрисовываются в 32-битный top-down DIB-буфер
+    размером size x size (иконка 16x16 по центру), затем BGRA переводится
+    в RGBA. Если альфа-канал полностью пуст (A == 0), но есть цветные
+    пиксели, для них выставляется A = 255.
+
+    Возвращает None при: не-Windows, пустом пути, отсутствующей иконке,
+    полностью пустом изображении или любой ошибке. Все ресурсы Windows
+    (иконка, HDC, HBITMAP, DIB) освобождаются в блоке finally.
+    """
+    if os.name != "nt":
+        return None
+    path = os.path.expandvars(str(target_path or "")).strip().strip('"').strip("'")
+    if not path:
+        return None
+    path = os.path.normpath(path)
+
+    hIcon = None
+    hdc_screen = None
+    hMemDC = None
+    hBmp = None
+    old_bmp = None
+    com_inited = False
+    try:
+        from ctypes import wintypes
+
+        shell32 = ctypes.WinDLL("shell32")
+        user32 = ctypes.WinDLL("user32")
+        gdi32 = ctypes.WinDLL("gdi32")
+        ole32 = ctypes.WinDLL("ole32")
+
+        # --- Инициализация COM (требуется для нативного извлечения иконки .lnk) ---
+        ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+        ole32.CoInitialize.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+
+        # --- Явные сигнатуры WinAPI (64-битные дескрипторы не обрезаются) ---
+        # shell32: ExtractIconExW (основной метод для .exe/.lnk)
+        shell32.ExtractIconExW.argtypes = [
+            wintypes.LPCWSTR,   # szFile
+            ctypes.c_int,      # iFirstIcon
+            ctypes.c_void_p,   # phIconLarge (может быть None)
+            ctypes.c_void_p,   # phIconSmall
+            ctypes.c_uint,     # nIcons
+        ]
+        shell32.ExtractIconExW.restype = ctypes.c_uint  # кол-во извлечённых иконок
+
+        # shell32: SHGetFileInfoW (фолбэк)
+        shell32.SHGetFileInfoW.argtypes = [
+            wintypes.LPCWSTR,   # pszPath
+            wintypes.DWORD,    # dwFileAttributes
+            ctypes.c_void_p,   # psf (указатель на структуру, передаётся через byref)
+            wintypes.UINT,     # cbSize
+            wintypes.DWORD,    # uFlags
+        ]
+        shell32.SHGetFileInfoW.restype = ctypes.c_void_p  # DWORD_PTR (64-бит)
+
+        # user32: GetDC / ReleaseDC / DrawIconEx / DestroyIcon
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+
+        user32.DrawIconEx.argtypes = [
+            wintypes.HDC,       # hdc
+            ctypes.c_int,       # x
+            ctypes.c_int,       # y
+            wintypes.HICON,     # hicon
+            ctypes.c_int,       # cx
+            ctypes.c_int,       # cy
+            wintypes.UINT,      # uStep
+            wintypes.HDC,       # hdcMask
+            wintypes.UINT,      # fuFlags
+        ]
+        user32.DrawIconEx.restype = wintypes.BOOL
+
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+
+        # gdi32: CreateCompatibleDC / CreateDIBSection / SelectObject /
+        #        DeleteObject / DeleteDC
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC,                    # hdc
+            ctypes.c_void_p,                 # pbmi (BITMAPINFOHEADER)
+            wintypes.UINT,                   # iUsage
+            ctypes.POINTER(ctypes.c_void_p), # ppvBits
+            wintypes.HANDLE,                 # hSection
+            wintypes.DWORD,                  # dwOffset
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+
+        # --- Инициализация COM: hr == 0 (S_OK) или 1 (S_FALSE) — COM готов ---
+        hr = ole32.CoInitialize(None)
+        if hr in (0, 1):
+            com_inited = True
+
+        # --- Получение иконки ---
+        # Основной способ: SHGetFileInfoW. При инициализированном COM и
+        # нормализованном пути нативно извлекает иконку для .lnk (включая
+        # кастомные IconLocation), .exe, .ico и папок.
+        class SHFILEINFOW(ctypes.Structure):
+            _fields_ = [
+                ("hIcon", wintypes.HICON),
+                ("iIcon", ctypes.c_int),
+                ("dwAttributes", wintypes.DWORD),
+                ("szDisplayName", wintypes.WCHAR * 260),
+                ("szTypeName", wintypes.WCHAR * 80),
+            ]
+
+        SHGFI_ICON = 0x000000100
+        SHGFI_SMALLICON = 0x000000001
+        shfi = SHFILEINFOW()
+        result = shell32.SHGetFileInfoW(
+            path, 0, ctypes.byref(shfi), ctypes.sizeof(shfi),
+            SHGFI_ICON | SHGFI_SMALLICON,
+        )
+        if result and shfi.hIcon:
+            hIcon = shfi.hIcon
+
+        # Фолбэк: ExtractIconExW для файлов с ресурсами иконок
+        if not hIcon and path.lower().endswith((".exe", ".dll", ".ico")):
+            hIconSmall = wintypes.HICON()
+            count = shell32.ExtractIconExW(path, 0, None, ctypes.byref(hIconSmall), 1)
+            if count > 0 and hIconSmall:
+                hIcon = hIconSmall
+
+        if not hIcon:
+            return None
+
+        # --- Создание 32-битного top-down DIB-буфера size x size ---
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", ctypes.c_long),
+                ("biHeight", ctypes.c_long),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", ctypes.c_long),
+                ("biYPelsPerMeter", ctypes.c_long),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        hdc_screen = user32.GetDC(None)
+        hMemDC = gdi32.CreateCompatibleDC(hdc_screen)
+        if not hMemDC:
+            return None
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = size
+        bmi.biHeight = -size  # отрицательная высота — top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+
+        bits = ctypes.c_void_p()
+        hBmp = gdi32.CreateDIBSection(
+            hdc_screen, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
+        )
+        if not hBmp or not bits.value:
+            return None
+
+        old_bmp = gdi32.SelectObject(hMemDC, hBmp)
+
+        # --- Отрисовка иконки 16x16 по центру буфера ---
+        icon_size = 16
+        offset_x = max((size - icon_size) // 2, 0)
+        offset_y = max((size - icon_size) // 2, 0)
+        DI_NORMAL = 0x0003
+        drawn = user32.DrawIconEx(
+            hMemDC, offset_x, offset_y, hIcon, icon_size, icon_size, 0, None, DI_NORMAL
+        )
+        if not drawn:
+            return None
+
+        # --- Чтение пикселей BGRA и перевод в RGBA ---
+        pixel_buf = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
+        bgra = bytes(pixel_buf)
+        rgba = bytearray(size * size * 4)
+        has_alpha = False
+        has_color = False
+        for i in range(0, len(bgra), 4):
+            b, g, r, a = bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]
+            rgba[i] = r
+            rgba[i + 1] = g
+            rgba[i + 2] = b
+            rgba[i + 3] = a
+            if a != 0:
+                has_alpha = True
+            if r or g or b:
+                has_color = True
+        if not has_alpha:
+            if not has_color:
+                return None  # все пиксели полностью пустые
+            for i in range(0, len(rgba), 4):
+                if rgba[i] or rgba[i + 1] or rgba[i + 2]:
+                    rgba[i + 3] = 255
+
+        # --- Упаковка RGBA в PNG в памяти (IHDR + IDAT + IEND) ---
+        def _png_chunk(tag: bytes, data: bytes) -> bytes:
+            body = tag + data
+            crc = zlib.crc32(body) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + body + struct.pack(">I", crc)
+
+        ihdr_data = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)  # 8-bit RGBA
+        stride = size * 4
+        raw_rows = bytearray()
+        for y in range(size):
+            raw_rows.append(0)  # фильтр строки: None
+            raw_rows += rgba[y * stride:(y + 1) * stride]
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_data)
+            + _png_chunk(b"IDAT", zlib.compress(bytes(raw_rows)))
+            + _png_chunk(b"IEND", b"")
+        )
+        return tk.PhotoImage(master=master, data=png_bytes)
+    except Exception:
+        return None
+    finally:
+        # Обязательное освобождение всех ресурсов Windows
+        try:
+            if hMemDC and old_bmp:
+                gdi32.SelectObject(hMemDC, old_bmp)
+            if hBmp:
+                gdi32.DeleteObject(hBmp)
+            if hMemDC:
+                gdi32.DeleteDC(hMemDC)
+            if hdc_screen:
+                user32.ReleaseDC(None, hdc_screen)
+            if hIcon:
+                user32.DestroyIcon(hIcon)
+        except Exception:
+            pass
+        if com_inited:
+            ole32.CoUninitialize()
 
 
 def get_slot_icon_key(slot: Dict[str, Any]) -> str:
