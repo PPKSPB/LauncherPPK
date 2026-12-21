@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v16 — модуль ядра (core_v16.py), сборка 16.002 (публичная версия 1.0.0-beta.1).
+LauncherPPK v17 — модуль ядра (core_v17.py), релиз 1.0.0-beta.2.
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -49,8 +49,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.1"
-APP_RELEASE_DATE = "20.12.2026"
+APP_VERSION = "1.0.0-beta.2"
+APP_RELEASE_DATE = "22.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 APP_LICENSE = "Условия лицензии уточняются"
@@ -91,6 +91,7 @@ DEFAULT_COLS = 2
 BUTTON_WIDTH = 188
 BUTTON_HEIGHT = 38
 ICON_SIZE = 18
+UAC_ICON_SIZE = 14
 
 # Максимальная длина пользовательского названия кнопки (символов)
 MAX_BUTTON_LABEL_LEN = 48
@@ -2040,6 +2041,41 @@ def build_icon(master: tk.Misc, icon_key: str, color: str) -> tk.PhotoImage:
     return img
 
 
+def build_uac_shield_icon(master: tk.Misc) -> tk.PhotoImage:
+    """Создаёт классический 3-цветный щит UAC размером 14x14 без внешних ресурсов."""
+    # '.' — прозрачный, 'K' — светло-стальной контрастный контур (виден и на тёмном,
+    # и на светлом фоне), 'B' — синий сектор (верх-лево и низ-право), 'Y' — жёлтый сектор.
+    pattern = [
+        "......KK......",
+        "..KKKKBBYYKKK.",
+        ".KKBBBBYYYYKK.",
+        ".KBBBBBYYYYYK.",
+        ".KBBBBBYYYYYK.",
+        ".KBBBBBYYYYYK.",
+        ".KYYYYYBBBBBK.",
+        ".KYYYYYBBBBBK.",
+        "..KYYYYBBBBK..",
+        "..KYYYYBBBBK..",
+        "...KYYYBBBK...",
+        "....KYYBBK....",
+        ".....KYBK.....",
+        "......KK......",
+    ]
+    colors = {
+        "K": "#94A3B8",
+        "B": "#1D6FE8",
+        "Y": "#F5B800",
+    }
+    img = tk.PhotoImage(master=master, width=UAC_ICON_SIZE, height=UAC_ICON_SIZE)
+    for y in range(min(UAC_ICON_SIZE, len(pattern))):
+        row = pattern[y]
+        for x in range(min(UAC_ICON_SIZE, len(row))):
+            color = colors.get(row[x])
+            if color is not None:
+                img.put(color, (x, y))
+    return img
+
+
 def extract_native_icon(master: tk.Misc, target_path: str, size: int = ICON_SIZE) -> Optional[tk.PhotoImage]:
     """
     Извлекает системную иконку файла или ярлыка Windows (маленькая, 16x16)
@@ -2325,8 +2361,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v16.py, расположенному рядом с core_v16.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v16.py")
+    """Возвращает путь к main_v17.py, расположенному рядом с core_v17.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v17.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:
@@ -2334,7 +2370,7 @@ def build_autostart_command(minimized: bool = False) -> str:
     Формирует строку запуска для автозагрузки Windows.
 
     Для EXE-сборки (sys.frozen) используется только путь к исполняемому файлу,
-    иначе — путь к python и main_v16.py. При minimized=True добавляется
+    иначе — путь к python и main_v17.py. При minimized=True добавляется
     аргумент « --minimized».
     """
     if getattr(sys, "frozen", False):

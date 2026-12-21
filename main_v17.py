@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v16 — главный модуль приложения (main_v16.py), сборка 16.001.
+LauncherPPK v17 — главный модуль приложения (main_v17.py), релиз 1.0.0-beta.2.
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
@@ -25,7 +25,7 @@ LauncherPPK v16 — главный модуль приложения (main_v16.p
 Сборка 15.002: работа с core_v15 и dialogs_v15 — 25 встроенных
 системных служб Windows; пункт «Об этой службе» (ctx.about_service)
 в контекстном меню ПКМ плитки для слотов типа KIND_SERVICE.
-Сборка 16.001: переключение на core_v16 и dialogs_v16 — разделённые
+Сборка 16.001: переключение на core_v17 и dialogs_v17 — разделённые
 пути для портативного EXE (APP_DIR для config.json/localization.json
 и export/import, get_resource_dir() для assets/launcher.ico).
 """
@@ -38,7 +38,7 @@ from tkinter import filedialog
 from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
 
-from core_v16 import (
+from core_v17 import (
     APP_DIR,
     APP_TITLE,
     APP_VERSION,
@@ -59,6 +59,7 @@ from core_v16 import (
     SystemTrayIcon,
     acquire_single_instance,
     build_icon,
+    build_uac_shield_icon,
     export_config_to_file,
     check_activate_event,
     close_activate_event,
@@ -87,7 +88,7 @@ from core_v16 import (
     signal_existing_instance,
     validate_window_position,
 )
-from dialogs_v16 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
+from dialogs_v17 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
@@ -159,8 +160,6 @@ def _raw_slot_label(slot: Dict[str, Any], loc: Optional[Any] = None) -> str:
         raw_label = get_service_name(str(slot["service_id"]), loc)
     elif not raw_label:
         raw_label = _t("tile.no_name", "Без названия")
-    if slot.get("admin"):
-        raw_label = f"{raw_label} {_t('tile.admin_suffix', '[Адм.]')}"
     return raw_label
 
 
@@ -278,6 +277,7 @@ class GridTile:
         self._bg_hover = "#E5F1FB"
         self._bg_active = "#CCE4F7"
         self._icon_ref: Optional[tk.PhotoImage] = None
+        self._admin_icon_ref: Optional[tk.PhotoImage] = None
 
         # Внешняя рамка 1 px
         self.border_frame = tk.Frame(parent, padx=1, pady=1)
@@ -304,7 +304,11 @@ class GridTile:
         )
         self.text_lbl.pack(side="left", fill="both", expand=True, padx=(0, 8))
 
-        for widget in (self.inner, self.icon_lbl, self.text_lbl):
+        # Иконка щита UAC: создаётся без упаковки и показывается
+        # только у слотов с признаком admin=True (см. render())
+        self.admin_lbl = tk.Label(self.inner, bd=0, cursor="hand2")
+
+        for widget in (self.inner, self.icon_lbl, self.text_lbl, self.admin_lbl):
             widget.bind("<Enter>", self._on_enter)
             widget.bind("<Leave>", self._on_leave)
             widget.bind("<ButtonPress-1>", self._on_press)
@@ -320,6 +324,7 @@ class GridTile:
         layout: Optional[Dict[str, Any]] = None,
         unavailable: bool = False,
         localization: Optional[Any] = None,
+        admin_icon: Optional[tk.PhotoImage] = None,
     ) -> None:
         """
         Обновляет внешний вид плитки под текущий слот и тему.
@@ -332,6 +337,7 @@ class GridTile:
         кнопки в theme["fg_error"], сохраняя шрифт и геометрию без изменений.
         """
         self._icon_ref = icon_img
+        self._admin_icon_ref = admin_icon
         is_empty = not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY
 
         self._bg_normal = theme["btn_empty_bg"] if is_empty else theme["btn_bg"]
@@ -361,6 +367,21 @@ class GridTile:
         self.border_frame.configure(bg=theme["border"])
         self.icon_lbl.configure(image=self._icon_ref, bg=self._bg_normal)
         self.text_lbl.configure(text=display_text, fg=fg_color, font=font_use, bg=self._bg_normal)
+
+        # Иконка щита UAC показывается только у административных слотов
+        is_admin = bool(isinstance(slot, dict) and slot.get("admin")) and (admin_icon is not None)
+        if is_admin:
+            self.admin_lbl.configure(image=self._admin_icon_ref, bg=self._bg_normal)
+            if not self.admin_lbl.winfo_manager():
+                self.admin_lbl.pack(side="right", padx=(0, 8), pady=(0, 3))
+            # Небольшой зазор 4 px между текстом и щитом
+            self.text_lbl.pack_configure(padx=(0, 4))
+        else:
+            if self.admin_lbl.winfo_manager():
+                self.admin_lbl.pack_forget()
+            self.admin_lbl.configure(image="")
+            self.text_lbl.pack_configure(padx=(0, 8))
+
         self._apply_bg(self._bg_hover if self._hovered else self._bg_normal)
 
     @staticmethod
@@ -373,6 +394,7 @@ class GridTile:
         self.inner.configure(bg=color)
         self.icon_lbl.configure(bg=color)
         self.text_lbl.configure(bg=color)
+        self.admin_lbl.configure(bg=color)
 
     def _on_enter(self, _event: tk.Event) -> None:
         self._hovered = True
@@ -456,6 +478,8 @@ class LauncherApp:
             save_config(self.config)
         self.localization.set_language(str(self.config["language"]))
         self.icon_cache: Dict[str, tk.PhotoImage] = {}
+        # Иконка щита UAC для слотов с признаком admin=True
+        self._uac_shield_icon = build_uac_shield_icon(self.root)
         # Нормализованные пути файлов, для которых не удалось извлечь
         # родную иконку Windows (чтобы не повторять дорогие попытки)
         self._failed_native_icons: set = set()
@@ -890,11 +914,19 @@ class LauncherApp:
             for s, bad in zip(slots, unavailable)
         ]
 
+        # Признак административного запуска для каждого слота:
+        # под щит UAC резервируется фиксированная ширина UAC_RESERVE px
+        UAC_RESERVE = 20
+        admin_flags = [
+            bool(isinstance(s, dict) and s.get("admin"))
+            for s in slots
+        ]
+
         max_text_w = 0
-        for text in raw_labels:
-            measured = font_obj.measure(text)
-            if measured > max_text_w:
-                max_text_w = measured
+        for text, is_adm in zip(raw_labels, admin_flags):
+            effective_w = font_obj.measure(text) + (UAC_RESERVE if is_adm else 0)
+            if effective_w > max_text_w:
+                max_text_w = effective_w
 
         button_w = min(
             max(max_text_w + BUTTON_CONTENT_OVERHEAD, BTN_MIN_WIDTH),
@@ -904,8 +936,9 @@ class LauncherApp:
 
         texts: List[str] = []
         has_two_lines = False
-        for text in raw_labels:
-            laid_out, two_lines = _layout_button_label(text, font_obj, text_avail)
+        for text, is_adm in zip(raw_labels, admin_flags):
+            slot_avail = max(text_avail - (UAC_RESERVE if is_adm else 0), 24)
+            laid_out, two_lines = _layout_button_label(text, font_obj, slot_avail)
             texts.append(laid_out)
             has_two_lines = has_two_lines or two_lines
 
@@ -1003,7 +1036,8 @@ class LauncherApp:
                 "text": texts[idx] if idx < len(texts) else "",
             }
             tile.render(slot, t, icon_img, layout, unavailable=unavailable,
-                        localization=self.localization)
+                        localization=self.localization,
+                        admin_icon=self._uac_shield_icon)
 
     def _center_main_window(self) -> None:
         self.root.update_idletasks()
