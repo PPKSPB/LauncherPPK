@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v17 — модуль ядра (core_v17.py), релиз 1.0.0-beta.3.
+LauncherPPK v17 — модуль ядра (core_v17.py), релиз 1.0.0-beta.4.
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -38,6 +38,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import webbrowser
@@ -49,8 +50,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.3"
-APP_RELEASE_DATE = "23.12.2026"
+APP_VERSION = "1.0.0-beta.4"
+APP_RELEASE_DATE = "24.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 APP_LICENSE = "Условия лицензии уточняются"
@@ -58,6 +59,45 @@ CONFIG_FILENAME = "config.json"
 
 # Относительный путь к внешней иконке приложения
 APP_ICON_REL_PATH = os.path.join("assets", "launcher.ico")
+
+# Сборка 17: относительный путь постоянной копии иконки в %LOCALAPPDATA%
+# (или системном temp, если LOCALAPPDATA недоступен).
+ICON_CACHE_REL_PATH = os.path.join("LauncherPPK", "launcher.ico")
+
+
+def _get_icon_cache_path() -> str:
+    """
+    Сборка 17: путь к постоянной копии иконки в %LOCALAPPDATA%\\LauncherPPK
+    (или tempfile.gettempdir(), если LOCALAPPDATA не задан).
+    """
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return os.path.join(base, ICON_CACHE_REL_PATH)
+
+
+def _persist_app_icon_path(source_path: str) -> str:
+    """
+    Сборка 17: в режиме PyInstaller --onefile копирует иконку из временной
+    папки sys._MEIPASS в постоянный кэш %LOCALAPPDATA%\\LauncherPPK\\
+    launcher.ico и возвращает постоянный путь. Копирование выполняется
+    через shutil.copy2, если файл в кэше отсутствует или его размер
+    отличается от исходного. При любой ошибке возвращается исходный путь.
+
+    Это нужно, чтобы системный трей Windows и iconbitmap() не удерживали
+    дескриптор внутри временной папки _MEI* PyInstaller при выходе из
+    программы.
+    """
+    cache_path = _get_icon_cache_path()
+    try:
+        if os.path.isfile(cache_path):
+            if os.path.getsize(cache_path) == os.path.getsize(source_path):
+                return cache_path
+        cache_dir = os.path.dirname(cache_path)
+        os.makedirs(cache_dir, exist_ok=True)
+        shutil.copy2(source_path, cache_path)
+        return cache_path
+    except Exception:
+        # Кэш недоступен — безопасный откат на исходный путь из _MEIPASS.
+        return source_path
 
 
 def get_app_icon_path() -> Optional[str]:
@@ -68,6 +108,11 @@ def get_app_icon_path() -> Optional[str]:
     При любом несоответствии возвращает None — приложение продолжит работу
     со стандартной иконкой Tkinter. Путь ищется через get_resource_dir():
     sys._MEIPASS при сборке PyInstaller --onefile, иначе каталог приложения.
+
+    Сборка 17: в frozen-режиме иконка копируется из sys._MEIPASS в постоянный
+    кэш %LOCALAPPDATA%\\LauncherPPK\\launcher.ico (при отсутствии или
+    отличающемся по размеру файле), и возвращается постоянный путь — трей и
+    iconbitmap() больше не держат дескриптор во временной папке _MEI*.
     """
     icon_path = os.path.join(get_resource_dir(), APP_ICON_REL_PATH)
     if not os.path.isfile(icon_path):
@@ -81,6 +126,9 @@ def get_app_icon_path() -> Optional[str]:
         return None
     if header != b"\x00\x00\x01\x00":
         return None
+    # Сборка 17: в скомпилированном режиме отдаём постоянную копию из кэша.
+    if getattr(sys, "frozen", False):
+        icon_path = _persist_app_icon_path(icon_path)
     return str(icon_path)
 
 MIN_GRID = 2
@@ -1462,6 +1510,58 @@ def _windows_launch_error_message(code: int, target: str) -> str:
     return f"Ошибка запуска Windows (код {code}):\n{target}"
 
 
+def _is_console_exe(exe_path: str) -> bool:
+    """
+    Сборка 17: определяет по PE-заголовку, является ли exe консольным
+    приложением (Subsystem == 3, IMAGE_SUBSYSTEM_WINDOWS_CUI). Оконные GUI-
+    приложения (Chromium/CEF и т.п.) возвращают False и запускаются через
+    ShellExecuteW. При любой ошибке чтения возвращает False (безопасный
+    fallback — штатный ShellExecuteW).
+    """
+    try:
+        with open(exe_path, "rb") as fh:
+            dos_hdr = fh.read(64)
+            if len(dos_hdr) < 64 or dos_hdr[:2] != b"MZ":
+                return False
+            e_lfanew = struct.unpack_from("<I", dos_hdr, 0x3C)[0]
+            fh.seek(e_lfanew)
+            pe_hdr = fh.read(24 + 68 + 2)
+            if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
+                return False
+            # Optional header: magic в первых 2 байтах (0x10B — PE32, 0x20B — PE32+)
+            magic = struct.unpack_from("<H", pe_hdr, 24)[0]
+            if magic not in (0x10B, 0x20B):
+                return False
+            # Subsystem — 2-байтовое поле Optional header по смещению 68
+            subsystem = struct.unpack_from("<H", pe_hdr, 24 + 68)[0]
+            return subsystem == 3
+    except Exception:
+        return False
+
+
+def _build_clean_env() -> Dict[str, str]:
+    """
+    Сборка 17: чистое окружение для дочерних процессов — удаляет следы
+    PyInstaller (_MEIPASS2, TCL_LIBRARY, TK_LIBRARY и каталоги временной
+    распаковки sys._MEIPASS из PATH), чтобы GUI-приложения не наследовали
+    переменные окружения лаунчера.
+    """
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        for key in ("_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(key, None)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            meipass_norm = os.path.normcase(os.path.normpath(meipass))
+            path_val = env.get("PATH", "")
+            kept = [
+                part for part in path_val.split(os.pathsep)
+                if part and os.path.normcase(os.path.normpath(part)) != meipass_norm
+            ]
+            env["PATH"] = os.pathsep.join(kept)
+    return env
+
+
 def _execute_command(target: str, args: str = "", run_admin: bool = False, via_explorer: bool = False) -> Tuple[bool, str]:
     """Выполняет системную команду или локальный файл в Windows."""
     # Сборка 17: исходный путь до подмены .cpl на control.exe — его открывает
@@ -1511,7 +1611,11 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False, via_e
                 # папку «Документы», а не как запуск процесса — стартуем
                 # его вообще без аргументов (или только с пользовательскими).
                 if orig_target.lower() in ("explorer.exe", "explorer"):
-                    subprocess.Popen(["explorer.exe"] + explorer_args, close_fds=True)
+                    subprocess.Popen(
+                        ["explorer.exe"] + explorer_args,
+                        env=_build_clean_env(),
+                        close_fds=True,
+                    )
                     return True, ""
                 # Системные утилиты передаём Проводнику строго полным путём:
                 # при передаче голого имени (taskmgr, diskmgmt.msc) Проводник
@@ -1521,6 +1625,7 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False, via_e
                 if resolved:
                     subprocess.Popen(
                         ["explorer.exe", resolved] + explorer_args,
+                        env=_build_clean_env(),
                         close_fds=True,
                     )
                     return True, ""
@@ -1529,12 +1634,18 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False, via_e
             except Exception as exc:
                 return False, f"Ошибка запуска через Проводник:\n{exc}"
 
-        # Локальные EXE запускаем с флагом CREATE_NEW_CONSOLE: это изолирует
-        # консольные программы (например, Far Manager) в собственном окне консоли
-        # с валидным экранным буфером и не даёт их выводу попадать в консоль
-        # LauncherPPK. Для runas оставляем ShellExecuteW, поскольку именно он
-        # вызывает UAC.
-        if target_exists and expanded_target.lower().endswith(".exe") and not run_admin:
+        # Сборка 17: CREATE_NEW_CONSOLE применяется только к консольным
+        # приложениям (Far Manager и т.п.) — проверяем PE-заголовок через
+        # _is_console_exe(). Оконные GUI-программы (Lesta Game Center /
+        # lgc.exe на Chromium/CEF и подобные) пропускаем эту ветку, чтобы
+        # они запускались нативно через ShellExecuteW ниже — без лишней
+        # консоли и без наследования «грязного» окружения PyInstaller.
+        if (
+            target_exists
+            and expanded_target.lower().endswith(".exe")
+            and not run_admin
+            and _is_console_exe(expanded_target)
+        ):
             try:
                 creation_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
                 creation_flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -1545,6 +1656,7 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False, via_e
                     command_line,
                     executable=expanded_target,
                     cwd=work_dir,
+                    env=_build_clean_env(),
                     creationflags=creation_flags,
                     close_fds=True,
                 )

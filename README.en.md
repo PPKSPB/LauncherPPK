@@ -4,7 +4,7 @@
 
 Lightweight desktop application and Windows system utility launcher for Windows 10/11, built with Python 3.8+ and Tkinter (tk + ttk). 100% standard library — zero third-party pip dependencies.
 
-Current release: **v1.0.0-beta.3 (2026-12-23, v17 branch)**.
+Current release: **v1.0.0-beta.4 (2026-12-24, v17 branch)**.
 
 ## Key Features
 
@@ -62,6 +62,12 @@ Requirements: Windows 10/11, Python 3.8+, standard library and tkinter only (no 
 - `assets/launcher.ico` — application icon (window and system tray)
 - `LauncherPPK.spec` — PyInstaller build specification (single-file portable EXE)
 - `config.json` — personal user settings file (not stored in the repository)
+
+## What's New in v1.0.0-beta.4 (2026-12-24)
+
+- **PE-header-based launch split** (`_is_console_exe()` in `core_v17.py`): console applications (e.g. Far Manager) are launched with `CREATE_NEW_CONSOLE` — each gets its own console window; windowed GUI applications (Lesta Game Center / Chromium/CEF and others) are launched natively via `ShellExecuteW` without a stray console, exactly like launching from Windows Explorer.
+- **Clean PyInstaller environment** (`_build_clean_env()`): child processes no longer inherit `_MEIPASS2`, `TCL_LIBRARY`, `TK_LIBRARY` or the `sys._MEIPASS` unpacking directories from `PATH` — GUI applications run without the launcher's polluted environment.
+- **Persistent application icon cache** (`_persist_app_icon_path()`): in the compiled (frozen) mode the icon is copied from the PyInstaller temp folder to `%LOCALAPPDATA%\LauncherPPK\launcher.ico` and used from there — the system tray and windows no longer hold file handles inside the `_MEI*` temp folder on exit.
 
 ## What's New in v17 (v1.0.0-beta.3)
 
