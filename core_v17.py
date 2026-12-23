@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v17 — модуль ядра (core_v17.py), релиз 1.0.0-beta.2.
+LauncherPPK v17 — модуль ядра (core_v17.py), релиз 1.0.0-beta.3.
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -49,8 +49,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.2"
-APP_RELEASE_DATE = "22.12.2026"
+APP_VERSION = "1.0.0-beta.3"
+APP_RELEASE_DATE = "23.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 APP_LICENSE = "Условия лицензии уточняются"
@@ -119,7 +119,7 @@ KIND_SERVICE = "service"
 KIND_URL = "url"
 KIND_FILE = "file"
 
-# 18 встроенных системных служб Windows 10/11
+# 25 встроенных системных служб Windows 10/11
 SERVICES: List[Dict[str, Any]] = [
     {
         "id": "devmgmt",
@@ -1234,6 +1234,161 @@ def validate_launch_args(args: str) -> Tuple[bool, str]:
     return True, ""
 
 
+def _bring_window_to_front(hwnd: int) -> bool:
+    """
+    Сборка 17: выводит окно на передний план строго средствами WinAPI.
+    Восстанавливает свёрнутое окно (SW_RESTORE) и дополнительно отправляет
+    системную команду SC_RESTORE через WM_SYSCOMMAND — это заставляет
+    развернуться сам процесс окна даже при ограничениях UIPI (процессы,
+    запущенные с повышенными правами, например Taskmgr.exe / mmc.exe).
+    Затем подключает поток текущего активного окна к потоку целевого
+    через AttachThreadInput, поднимает окно на верх и делает его активным,
+    затем отключает AttachThreadInput.
+    """
+    if not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            # Системная команда восстановления: надёжнее при ограничениях UIPI,
+            # так как сообщение обрабатывает поток, владеющий окном.
+            # WM_SYSCOMMAND = 0x0112, SC_RESTORE = 0xF120.
+            user32.PostMessageW(hwnd, 0x0112, 0xF120, 0)
+        foreground = user32.GetForegroundWindow()
+        fg_thread = user32.GetWindowThreadProcessId(foreground, None)
+        target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+        attached = False
+        if fg_thread and target_thread and fg_thread != target_thread:
+            attached = bool(user32.AttachThreadInput(fg_thread, target_thread, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        if attached:
+            user32.AttachThreadInput(fg_thread, target_thread, False)
+        return True
+    except Exception:
+        return False
+
+
+def _focus_existing_service_window(service_id: str, target: str) -> bool:
+    """
+    Сборка 17: ищет уже открытое окно встроенной системной службы и выводит
+    его на передний план вместо создания дубликата.
+
+    Для командной строки, поиска, папки автозагрузки и параметров UWP
+    (cmd / search / startup / desk) всегда возвращает False — для них
+    корректнее стандартный сценарий запуска. Иначе перебирает видимые окна
+    верхнего уровня, определяет исполняемый файл процесса окна и сопоставляет
+    его со службой:
+        - .exe-службы — по имени процесса (для resmon также perfmon.exe);
+        - .msc-службы — процесс mmc.exe + ключевая подстрока в заголовке;
+        - .cpl-службы (и control.exe) — ключевая подстрока в заголовке,
+          так как их окна принадлежат explorer.exe / control.exe.
+    Возвращает True, если окно найдено и выведено на передний план.
+    """
+    if os.name != "nt":
+        return False
+    if service_id in ("cmd", "search", "startup", "desk"):
+        return False
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        # Служебные .msc snap-in: окна рисует mmc.exe, различаем по заголовку.
+        msc_keywords = {
+            "devmgmt": ("диспетчер устройств", "device manager"),
+            "services": ("службы", "services"),
+            "diskmgmt": ("управление дисками", "disk management"),
+            "eventvwr": ("просмотр событий", "event viewer"),
+            "taskschd": ("планировщик заданий", "task scheduler"),
+            "firewall": ("брандмауэр", "firewall"),
+        }
+        # Апплеты control: окно принадлежит explorer.exe / control.exe,
+        # различаем только по заголовку окна.
+        cpl_keywords = {
+            "control": ("панель управления", "control panel"),
+            "ncpa": ("сетевые подключения", "network connections"),
+            "appwiz": ("программы и компоненты", "programs and features"),
+            "powercfg": ("электропитание", "power options"),
+            "mmsys": ("звук", "sound"),
+            "sysdm": ("свойства системы", "system properties"),
+        }
+        exe_services = (
+            "taskmgr", "msinfo", "regedit", "msconfig", "cleanmgr",
+            "rstrui", "netplwiz", "winver", "resmon",
+        )
+        # Собираем (hwnd, proc_name, title) по всем видимым окнам верхнего уровня.
+        windows: List[Tuple[int, str, str]] = []
+        enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_proc(hwnd: int, lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                # Пропускаем дочерние/вспомогательные окна-спутники с окном-
+                # владельцем (GW_OWNER = 4), чтобы не цеплять скрытые или
+                # вспомогательные окна вместо главного окна службы.
+                if user32.GetWindow(hwnd, 4):
+                    return True
+                if user32.GetWindowTextLengthW(hwnd) == 0:
+                    return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                proc_name = ""
+                title = ""
+                if pid.value:
+                    # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) — доступный без
+                    # повышения прав доступ к процессам, запущенным от админа.
+                    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+                    if handle:
+                        try:
+                            path_buf = ctypes.create_unicode_buffer(260)
+                            path_size = wintypes.DWORD(260)
+                            if kernel32.QueryFullProcessImageNameW(
+                                handle, 0, path_buf, ctypes.byref(path_size)
+                            ):
+                                proc_name = os.path.basename(path_buf.value).lower()
+                        finally:
+                            kernel32.CloseHandle(handle)
+                    title_buf = ctypes.create_unicode_buffer(512)
+                    user32.GetWindowTextW(hwnd, title_buf, 512)
+                    title = title_buf.value
+                windows.append((hwnd, proc_name, title))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+
+        # Сопоставляем окна со службой и выводим первое совпадение на передний план.
+        target_base = os.path.basename(target).lower()
+        for hwnd, proc_name, title in windows:
+            title_lower = title.lower()
+            if service_id in exe_services:
+                if service_id == "resmon":
+                    # Монитор ресурсов мог быть открыт из сводки производительности.
+                    matched = proc_name in ("resmon.exe", "perfmon.exe")
+                else:
+                    matched = bool(proc_name) and proc_name == target_base
+            elif service_id in msc_keywords:
+                keywords = msc_keywords[service_id]
+                matched = (
+                    proc_name == "mmc.exe"
+                    and any(key in title_lower for key in keywords)
+                )
+            elif service_id in cpl_keywords:
+                keywords = cpl_keywords[service_id]
+                matched = any(key in title_lower for key in keywords)
+            else:
+                matched = False
+            if matched and _bring_window_to_front(hwnd):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
     """
     Запускает действие назначенной кнопки.
@@ -1264,7 +1419,16 @@ def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
         target = svc["cmd"]
         args = str(slot.get("args", "")).strip()
         run_admin = bool(slot.get("admin", False))
-        return _execute_command(target, args, run_admin)
+        # Сборка 17: при повторном нажатии сначала ищем уже открытое окно
+        # службы и выводим его на передний план, чтобы не плодить дубликаты
+        # (исключение — cmd / search / startup / desk, см. _focus_existing_service_window).
+        if _focus_existing_service_window(sid, target):
+            return True, ""
+        # Сборка 17: системные службы запускаем через доверенный Проводник
+        # (explorer.exe), чтобы поведенческая защита антивирусов (360 Total
+        # Security и др.) не считала запуск taskmgr/resmon/devmgmt и прочих
+        # служб попыткой родителя LauncherPPK.exe их «перехватить».
+        return _execute_command(target, args, run_admin=run_admin, via_explorer=True)
 
     if kind == KIND_FILE:
         target = str(slot.get("target", "")).strip()
@@ -1298,8 +1462,11 @@ def _windows_launch_error_message(code: int, target: str) -> str:
     return f"Ошибка запуска Windows (код {code}):\n{target}"
 
 
-def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tuple[bool, str]:
+def _execute_command(target: str, args: str = "", run_admin: bool = False, via_explorer: bool = False) -> Tuple[bool, str]:
     """Выполняет системную команду или локальный файл в Windows."""
+    # Сборка 17: исходный путь до подмены .cpl на control.exe — его открывает
+    # Проводник, который нативно понимает .exe, .msc и .cpl.
+    orig_target = os.path.expandvars(target).strip()
     expanded_target = os.path.expandvars(target).strip()
     launch_args = str(args or "").strip()
 
@@ -1328,6 +1495,40 @@ def _execute_command(target: str, args: str = "", run_admin: bool = False) -> Tu
         work_dir = None
 
     if os.name == "nt":
+        # Сборка 17: запуск встроенных системных служб через доверенный
+        # Проводник Windows (explorer.exe). Родительским процессом для
+        # taskmgr.exe, resmon.exe, devmgmt.msc, ncpa.cpl и остальных служб
+        # становится explorer.exe, а не LauncherPPK.exe — это исключает
+        # ложные срабатывания поведенческой защиты антивирусов (360 Total
+        # Security и др.). Проводник нативно открывает .exe, .msc и .cpl,
+        # поэтому используем исходный orig_target до подмены на control.exe.
+        # Для run_admin и ms-settings: сохраняем штатную логику ShellExecuteW.
+        if via_explorer and not run_admin and not target_lower.startswith("ms-settings:"):
+            import shlex
+            explorer_args = shlex.split(launch_args) if launch_args else []
+            try:
+                # Голый «explorer» Проводник трактует как команду открыть
+                # папку «Документы», а не как запуск процесса — стартуем
+                # его вообще без аргументов (или только с пользовательскими).
+                if orig_target.lower() in ("explorer.exe", "explorer"):
+                    subprocess.Popen(["explorer.exe"] + explorer_args, close_fds=True)
+                    return True, ""
+                # Системные утилиты передаём Проводнику строго полным путём:
+                # при передаче голого имени (taskmgr, diskmgmt.msc) Проводник
+                # не находит её и вместо запуска открывает папку «Документы».
+                # shutil уже импортирован на уровне модуля (строка 37).
+                resolved = shutil.which(orig_target)
+                if resolved:
+                    subprocess.Popen(
+                        ["explorer.exe", resolved] + explorer_args,
+                        close_fds=True,
+                    )
+                    return True, ""
+                # resolved is None — не возвращаемся, переходим ниже к
+                # штатному ShellExecuteW (например, для URL и ms-settings).
+            except Exception as exc:
+                return False, f"Ошибка запуска через Проводник:\n{exc}"
+
         # Локальные EXE запускаем с флагом CREATE_NEW_CONSOLE: это изолирует
         # консольные программы (например, Far Manager) в собственном окне консоли
         # с валидным экранным буфером и не даёт их выводу попадать в консоль

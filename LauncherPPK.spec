@@ -26,7 +26,13 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,  # Сборка 17: UPX-упаковка отключена — устраняет блокировку
+                # временных DLL антивирусом 360 Total Security и снижает
+                # ложные эвристические срабатывания.
+                # Примечание: PyInstaller 6.22.3 не имеет опции подавления
+                # сообщения "Failed to remove temporary directory" в EXE();
+                # опция hide_console неприменима при console=False.
+                # Мусор _MEI* подчищается в main_v17._cleanup_stale_mei_dirs().
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,

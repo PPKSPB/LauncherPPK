@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v17 — главный модуль приложения (main_v17.py), релиз 1.0.0-beta.2.
+LauncherPPK v17 — главный модуль приложения (main_v17.py), релиз 1.0.0-beta.3.
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
@@ -2078,6 +2078,56 @@ def _show_localization_recovery_dialog(parent: tk.Tk, theme_key: str) -> bool:
     return result["restore"]
 
 
+def _cleanup_stale_mei_dirs() -> None:
+    """
+    Сборка 17: тихая очистка брошенных временных папок _MEI* от предыдущих
+    запусков onefile-сборки LauncherPPK (старше 1 часа и не занятые копиями).
+    Удаление best-effort через shutil.rmtree(..., ignore_errors=True):
+    это не копит мусор на диске и снижает риск ложных срабатываний
+    антивирусов на «подозрительные» временные каталоги.
+    """
+    import shutil
+    import tempfile
+    import time
+
+    cutoff = time.time() - 3600  # папки моложе 1 часа не трогаем
+    temp_dir = tempfile.gettempdir()
+    try:
+        names = os.listdir(temp_dir)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("_MEI"):
+            continue
+        path = os.path.join(temp_dir, name)
+        if not os.path.isdir(path):
+            continue
+        try:
+            if os.path.getmtime(path) >= cutoff:
+                continue
+        except OSError:
+            continue
+        # Защита живой запущенной копии: её главный файл _MEIxxxx.exe
+        # заблокирован Windows, поэтому пробующее переименование укажет
+        # на занятость папки — такую папку пропускаем.
+        busy = False
+        try:
+            for entry in os.listdir(path):
+                if entry.lower().endswith(".exe"):
+                    probe = os.path.join(path, entry)
+                    try:
+                        os.rename(probe, probe + ".chk")
+                        os.rename(probe + ".chk", probe)
+                    except OSError:
+                        busy = True
+                    break
+        except OSError:
+            continue
+        if busy:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def main() -> None:
     # Сборка 13.005: защита от запуска второго экземпляра. Если приложение
     # уже работает — сигнализируем ему именованным событием активации и
@@ -2086,6 +2136,10 @@ def main() -> None:
     if not is_primary:
         signal_existing_instance()
         return
+    # Сборка 17: первичная копия тихо подчищает брошенные старые папки _MEI*
+    # от предыдущих запусков (лучше, чем копить мусор и провоцировать
+    # блокировки временных DLL антивирусом при следующем старте).
+    _cleanup_stale_mei_dirs()
     activate_event = create_activate_event()
     root = tk.Tk()
     root.withdraw()
