@@ -2,10 +2,10 @@
 
 
 a = Analysis(
-    ['main_v17.py'],
+    ['main_v18.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets/launcher.ico', 'assets')],
+    datas=[('assets/launcher.ico', 'assets'), ('assets/themes', 'assets/themes')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

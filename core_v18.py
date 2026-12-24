@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v17 — модуль ядра (core_v17.py), релиз 1.0.0-beta.4.
+LauncherPPK v18 — модуль ядра (core_v18.py), релиз 1.0.0-beta.5.
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -50,7 +50,7 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.4"
+APP_VERSION = "1.0.0-beta.5"
 APP_RELEASE_DATE = "24.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
@@ -400,66 +400,72 @@ LEGACY_ID_MAP: Dict[str, str] = {
 THEMES: Dict[str, Dict[str, str]] = {
     "windows": {
         "title": "Стандартная Windows",
-        "bg": "#F0F0F0",
-        "panel_bg": "#E1E1E1",
+        "ttk_theme": "forest-light",
+        "bg": "#FFFFFF",
+        "panel_bg": "#F3F3F3",
         "btn_bg": "#FFFFFF",
-        "btn_hover": "#E5F1FB",
-        "btn_active": "#CCE4F7",
+        "btn_hover": "#EBF5EF",
+        "btn_active": "#D9ECE1",
         "btn_empty_bg": "#F7F7F7",
-        "border": "#ADADAD",
-        "border_focus": "#0078D7",
-        "fg": "#1A1A1A",
-        "fg_muted": "#6E6E6E",
-        "fg_disabled": "#A0A0A0",
+        "border": "#D0D0D0",
+        "border_focus": "#217346",
+        "fg": "#313131",
+        "fg_muted": "#595959",
+        "fg_disabled": "#8C8C8C",
         "fg_error": "#C42B1C",
-        "accent": "#0078D7",
+        "accent": "#217346",
         "accent_fg": "#FFFFFF",
+        "icon_accent": "#0078D7",
         "entry_bg": "#FFFFFF",
-        "entry_disabled_bg": "#EBEBEB",
+        "entry_disabled_bg": "#EEEEEE",
         "popup_bg": "#FFFFFF",
-        "popup_hover": "#E5F1FB",
+        "popup_hover": "#EBF5EF",
     },
     "day": {
         "title": "День",
-        "bg": "#FCF8E8",
-        "panel_bg": "#F3EBC8",
-        "btn_bg": "#FFFDF5",
-        "btn_hover": "#F7ECC6",
-        "btn_active": "#EFE0AD",
-        "btn_empty_bg": "#F9F3DC",
-        "border": "#C8B98B",
-        "border_focus": "#B87A14",
-        "fg": "#2E2614",
-        "fg_muted": "#7A6D52",
-        "fg_disabled": "#AFA388",
-        "fg_error": "#B34700",
-        "accent": "#C47F17",
+        "ttk_theme": "forest-day",
+        "bg": "#FFFDF4",
+        "panel_bg": "#F5EED8",
+        "btn_bg": "#FFFDF4",
+        "btn_hover": "#FBF0D9",
+        "btn_active": "#F4E2BE",
+        "btn_empty_bg": "#F8F2DF",
+        "border": "#D8CCA8",
+        "border_focus": "#C97A16",
+        "fg": "#2F2A1E",
+        "fg_muted": "#5E5747",
+        "fg_disabled": "#7A7260",
+        "fg_error": "#B82A1E",
+        "accent": "#C97A16",
         "accent_fg": "#FFFFFF",
-        "entry_bg": "#FFFDF7",
-        "entry_disabled_bg": "#EFE8CE",
-        "popup_bg": "#FFFDF5",
-        "popup_hover": "#F7ECC6",
+        "icon_accent": "#C97A16",
+        "entry_bg": "#FFFDF4",
+        "entry_disabled_bg": "#F5EED8",
+        "popup_bg": "#FFFDF4",
+        "popup_hover": "#F5EED8",
     },
     "night": {
         "title": "Ночь",
-        "bg": "#1E1F22",
-        "panel_bg": "#2B2D30",
-        "btn_bg": "#2B2D30",
-        "btn_hover": "#393B40",
-        "btn_active": "#43454A",
-        "btn_empty_bg": "#252629",
-        "border": "#4E5157",
-        "border_focus": "#4C8EDA",
-        "fg": "#E6E8EB",
-        "fg_muted": "#9AA0A6",
-        "fg_disabled": "#666A70",
-        "fg_error": "#F28B82",
-        "accent": "#3574F0",
+        "ttk_theme": "forest-dark",
+        "bg": "#313131",
+        "panel_bg": "#282828",
+        "btn_bg": "#3A3A3A",
+        "btn_hover": "#444444",
+        "btn_active": "#254A36",
+        "btn_empty_bg": "#2B2B2B",
+        "border": "#525252",
+        "border_focus": "#217346",
+        "fg": "#EEEEEE",
+        "fg_muted": "#B5B5B5",
+        "fg_disabled": "#7A7A7A",
+        "fg_error": "#F27066",
+        "accent": "#217346",
         "accent_fg": "#FFFFFF",
-        "entry_bg": "#252629",
-        "entry_disabled_bg": "#202124",
-        "popup_bg": "#2B2D30",
-        "popup_hover": "#393B40",
+        "icon_accent": "#38B770",
+        "entry_bg": "#292929",
+        "entry_disabled_bg": "#242424",
+        "popup_bg": "#383838",
+        "popup_hover": "#254A36",
     },
 }
 
@@ -490,6 +496,51 @@ def get_resource_dir() -> str:
     if meipass:
         return meipass
     return get_base_dir()
+
+
+def apply_ttk_theme(root, theme_key: str) -> str:
+    """
+    Применяет ttk-тему оформления к переданному окну (root).
+
+    Определяет ttk-тему по ключу из THEMES (forest-light / forest-day /
+    forest-dark). Если тема отсутствует среди встроенных в Tk, пытается
+    загрузить её из assets/themes/<имя>.tcl рядом с приложением.
+    Возвращает имя фактически применённой темы.
+    """
+    from tkinter import ttk
+
+    theme_cfg = THEMES.get(theme_key, THEMES["windows"])
+    ttk_name = theme_cfg.get("ttk_theme", "forest-light")
+
+    style = ttk.Style(root)
+
+    if ttk_name not in style.theme_names():
+        tcl_path = os.path.join(
+            get_resource_dir(), "assets", "themes", f"{ttk_name}.tcl"
+        )
+        if os.path.isfile(tcl_path):
+            root.tk.call("source", tcl_path)
+
+    try:
+        style.theme_use(ttk_name)
+    except Exception:
+        # При ошибке оставляем текущую тему style.theme_use()
+        pass
+
+    # Производные стили
+    style.configure(
+        "Accent.TButton",
+        foreground=theme_cfg["accent_fg"],
+        font=("Segoe UI", 9),
+    )
+    style.configure("TButton", padding=(10, 4))
+    style.configure(
+        "TCheckbutton",
+        background=theme_cfg["bg"],
+        foreground=theme_cfg["fg"],
+    )
+
+    return style.theme_use()
 
 
 # Сборка 14.004: папка программы (папка лаунчера) как константа —
@@ -2674,8 +2725,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v17.py, расположенному рядом с core_v17.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v17.py")
+    """Возвращает путь к main_v18.py, расположенному рядом с core_v18.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v18.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v17 — модуль диалоговых окон (dialogs_v17.py), релиз 1.0.0-beta.4.
+LauncherPPK v18 — модуль диалоговых окон (dialogs_v18.py), релиз 1.0.0-beta.5.
 Содержит:
 - модальные диалоги с кнопкой «Отмена» строго крайней справа;
 - кастомный выпадающий список выбора действия с защитой от координат (0, 0),
@@ -30,10 +30,10 @@ LauncherPPK v17 — модуль диалоговых окон (dialogs_v17.py),
 import os
 import tkinter as tk
 import webbrowser
-from tkinter import filedialog
+from tkinter import filedialog, ttk
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from core_v17 import (
+from core_v18 import (
     APP_AUTHOR,
     APP_LICENSE,
     APP_NAME,
@@ -552,31 +552,16 @@ class AssignDialog:
         self.target_var = tk.StringVar()
         self.target_var.trace_add("write", self._on_target_changed)
 
-        self.target_entry = tk.Entry(
+        self.target_entry = ttk.Entry(
             target_row,
             textvariable=self.target_var,
             font=FONT_UI,
-            fg=t["fg"],
-            bg=t["entry_bg"],
-            disabledforeground=t["fg_muted"],
-            disabledbackground=t["entry_disabled_bg"],
-            insertbackground=t["fg"],
-            relief="solid",
-            bd=1,
         )
         self.target_entry.pack(side="left", fill="x", expand=True, ipady=3)
 
-        self.browse_btn = tk.Button(
+        self.browse_btn = ttk.Button(
             target_row,
             text=self._tr("dlg.assign.browse", "Обзор..."),
-            font=FONT_UI,
-            fg=t["fg"],
-            bg=t["btn_bg"],
-            activebackground=t["btn_active"],
-            activeforeground=t["fg"],
-            relief="solid",
-            bd=1,
-            padx=10,
             command=self._on_browse_file,
         )
         self.browse_btn.pack(side="right", padx=(6, 0), ipady=1)
@@ -615,15 +600,10 @@ class AssignDialog:
         self._label_limit_guard = False
         self.label_var.trace_add("write", self._on_label_var_write)
 
-        self.label_entry = tk.Entry(
+        self.label_entry = ttk.Entry(
             self.win,
             textvariable=self.label_var,
             font=FONT_UI,
-            fg=t["fg"],
-            bg=t["entry_bg"],
-            insertbackground=t["fg"],
-            relief="solid",
-            bd=1,
         )
         self.label_entry.pack(fill="x", pady=(0, 2), ipady=3)
 
@@ -641,44 +621,30 @@ class AssignDialog:
         ).pack(fill="x", pady=(0, 8))
 
         # 4. Аргументы запуска
-        tk.Label(
+        self.args_caption_lbl = tk.Label(
             self.win,
             text=self._tr("dlg.assign.args_caption", "Аргументы запуска (необязательно):"),
             font=FONT_UI,
             fg=t["fg"],
             bg=t["bg"],
             anchor="w",
-        ).pack(fill="x", pady=(0, 3))
+        )
+        self.args_caption_lbl.pack(fill="x", pady=(0, 3))
 
         self.args_var = tk.StringVar()
-        self.args_entry = tk.Entry(
+        self.args_entry = ttk.Entry(
             self.win,
             textvariable=self.args_var,
             font=FONT_UI,
-            fg=t["fg"],
-            bg=t["entry_bg"],
-            disabledforeground=t["fg_muted"],
-            disabledbackground=t["entry_disabled_bg"],
-            insertbackground=t["fg"],
-            relief="solid",
-            bd=1,
         )
         self.args_entry.pack(fill="x", pady=(0, 8), ipady=3)
 
         # 5. Запуск от имени администратора
         self.admin_var = tk.BooleanVar(value=False)
-        self.admin_chk = tk.Checkbutton(
+        self.admin_chk = ttk.Checkbutton(
             self.win,
             text=self._tr("dlg.assign.run_admin", "Запуск от имени администратора"),
             variable=self.admin_var,
-            font=FONT_UI,
-            fg=t["fg"],
-            bg=t["bg"],
-            activebackground=t["bg"],
-            activeforeground=t["fg"],
-            selectcolor=t["entry_bg"],
-            disabledforeground=t["fg_disabled"],
-            anchor="w",
         )
         self.admin_chk.pack(fill="x", pady=(0, 6))
 
@@ -698,33 +664,20 @@ class AssignDialog:
         btn_bar = tk.Frame(self.win, bg=t["bg"])
         btn_bar.pack(fill="x", pady=(2, 0))
 
-        self.cancel_btn = tk.Button(
+        self.cancel_btn = ttk.Button(
             btn_bar,
             text=self._tr("dlg.assign.cancel", "Отмена"),
-            font=FONT_UI,
-            fg=t["fg"],
-            bg=t["btn_bg"],
-            activebackground=t["btn_active"],
-            activeforeground=t["fg"],
-            relief="solid",
-            bd=1,
             width=11,
             command=self._on_cancel,
         )
         self.cancel_btn.pack(side="right")
 
-        self.ok_btn = tk.Button(
+        self.ok_btn = ttk.Button(
             btn_bar,
             text=self._tr("dlg.assign.save", "Сохранить"),
-            font=FONT_UI_BOLD,
-            fg=t["accent_fg"],
-            bg=t["accent"],
-            activebackground=t["accent"],
-            activeforeground=t["accent_fg"],
-            relief="solid",
-            bd=1,
             width=11,
             command=self._on_save,
+            style="Accent.TButton",
         )
         self.ok_btn.pack(side="right", padx=(0, 8))
 
@@ -867,6 +820,33 @@ class AssignDialog:
         else:
             self._apply_choice(key, preserve_existing=False)
 
+    def _set_exec_options_visible(self, visible: bool) -> None:
+        """
+        Скрывает/показывает блок «Аргументы запуска» и чекбокс
+        «Запуск от имени администратора». При выборе URL блок скрыт,
+        при выборе файла или службы — показан. Виджеты возвращаются
+        через before=self.error_lbl, чтобы сохранить исходный порядок.
+        Высота окна подстраивается автоматически (geometry("")).
+        """
+        if visible:
+            if not self.args_caption_lbl.winfo_manager():
+                self.args_caption_lbl.pack(
+                    fill="x", pady=(0, 3), before=self.error_lbl
+                )
+            if not self.args_entry.winfo_manager():
+                self.args_entry.pack(
+                    fill="x", pady=(0, 8), ipady=3, before=self.error_lbl
+                )
+            if not self.admin_chk.winfo_manager():
+                self.admin_chk.pack(
+                    fill="x", pady=(0, 6), before=self.error_lbl
+                )
+        else:
+            self.args_caption_lbl.pack_forget()
+            self.args_entry.pack_forget()
+            self.admin_chk.pack_forget()
+        self.win.geometry("")
+
     def _apply_choice(self, key: str, preserve_existing: bool = False) -> None:
         self.selected_key = key
         self._updating_fields = True
@@ -880,6 +860,7 @@ class AssignDialog:
             self.browse_btn.configure(state="disabled")
             self.args_entry.configure(state="disabled")
             self.admin_chk.configure(state="disabled")
+            self._set_exec_options_visible(False)
             if not preserve_existing:
                 self.target_var.set("https://")
                 self.label_var.set("")
@@ -902,6 +883,7 @@ class AssignDialog:
             self.browse_btn.configure(state="normal")
             self.args_entry.configure(state="normal")
             self.admin_chk.configure(state="normal")
+            self._set_exec_options_visible(True)
             if not preserve_existing:
                 self.target_var.set("")
                 self.label_var.set("")
@@ -923,6 +905,7 @@ class AssignDialog:
             self.browse_btn.configure(state="disabled")
             self.args_entry.configure(state="normal")
             self.admin_chk.configure(state="normal")
+            self._set_exec_options_visible(True)
             if not preserve_existing:
                 self.label_var.set(get_service_name(key, self._localization))
                 self.args_var.set(svc["args"])
@@ -1241,33 +1224,20 @@ def ask_confirm_dialog(
         win.destroy()
         return "break"
 
-    cancel_btn = tk.Button(
+    cancel_btn = ttk.Button(
         btn_bar,
         text=tr_msg("dlg.cancel", "Отмена"),
-        font=FONT_UI,
-        fg=theme["fg"],
-        bg=theme["btn_bg"],
-        activebackground=theme["btn_active"],
-        activeforeground=theme["fg"],
-        relief="solid",
-        bd=1,
         width=11,
         command=on_cancel,
     )
     cancel_btn.pack(side="right")
 
-    confirm_btn = tk.Button(
+    confirm_btn = ttk.Button(
         btn_bar,
         text=confirm_text,
-        font=FONT_UI_BOLD,
-        fg=theme["accent_fg"],
-        bg=theme["accent"],
-        activebackground=theme["accent"],
-        activeforeground=theme["accent_fg"],
-        relief="solid",
-        bd=1,
         width=11,
         command=on_confirm,
+        style="Accent.TButton",
     )
     confirm_btn.pack(side="right", padx=(0, 8))
 
@@ -1355,18 +1325,12 @@ def show_message_dialog(
         win.destroy()
         return "break"
 
-    tk.Button(
+    ttk.Button(
         btn_bar,
         text=btn_text,
-        font=FONT_UI_BOLD,
-        fg=theme["accent_fg"],
-        bg=theme["accent"],
-        activebackground=theme["accent"],
-        activeforeground=theme["accent_fg"],
-        relief="solid",
-        bd=1,
         width=11,
         command=on_close,
+        style="Accent.TButton",
     ).pack(side="right")
 
     win.protocol("WM_DELETE_WINDOW", on_close)
@@ -1487,7 +1451,7 @@ def show_about_dialog(
             f"Сайт: {APP_SITE}",
         ).replace("{site}", APP_SITE),
         font=FONT_UI,
-        fg=theme["accent"],
+        fg=theme.get("icon_accent", theme["accent"]),
         bg=theme["bg"],
         cursor="hand2",
         anchor="w",
@@ -1522,17 +1486,11 @@ def show_about_dialog(
         win.destroy()
         return "break"
 
-    tk.Button(
+    ttk.Button(
         btn_bar,
         text=tr_about("dlg.close", "Закрыть"),
-        font=FONT_UI_BOLD,
-        fg=theme["accent_fg"],
-        bg=theme["accent"],
-        activebackground=theme["accent"],
-        activeforeground=theme["accent_fg"],
-        relief="solid",
-        bd=1,
         width=11,
+        style="Accent.TButton",
         command=on_close,
     ).pack(side="right")
 

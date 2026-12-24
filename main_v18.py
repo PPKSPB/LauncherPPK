@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v17 — главный модуль приложения (main_v17.py), релиз 1.0.0-beta.4.
+LauncherPPK v18 — главный модуль приложения (main_v18.py), релиз 1.0.0-beta.5.
 Реализует главное окно с фиксированной сеткой (от 2x2 до 5x5),
 верхнюю панель «Опции ▾» (размер сетки, тема оформления, выход),
 прямоугольные кнопки 188x38 px с программными иконками 18x18 px,
@@ -38,7 +38,7 @@ from tkinter import filedialog
 from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
 
-from core_v17 import (
+from core_v18 import (
     APP_DIR,
     APP_TITLE,
     APP_VERSION,
@@ -58,6 +58,7 @@ from core_v17 import (
     UI_HINTS,
     SystemTrayIcon,
     acquire_single_instance,
+    apply_ttk_theme,
     build_icon,
     build_uac_shield_icon,
     export_config_to_file,
@@ -88,7 +89,7 @@ from core_v17 import (
     signal_existing_instance,
     validate_window_position,
 )
-from dialogs_v17 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
+from dialogs_v18 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
@@ -978,6 +979,7 @@ class LauncherApp:
 
     def _apply_theme(self) -> None:
         t = self.theme
+        apply_ttk_theme(self.root, self.theme_key)
         self.root.configure(bg=t["bg"])
         self.top_bar.configure(bg=t["panel_bg"])
         self.top_sep.configure(bg=t["border"])
@@ -1027,7 +1029,7 @@ class LauncherApp:
             if unavailable:
                 icon_color = t["fg_error"]
             else:
-                icon_color = t["fg_muted"] if is_empty else t["accent"]
+                icon_color = t["fg_muted"] if is_empty else t.get("icon_accent", t["accent"])
             icon_img = self._get_slot_icon(slot, icon_color)
             layout = {
                 "width": metrics["width"],

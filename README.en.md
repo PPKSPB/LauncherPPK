@@ -4,7 +4,7 @@
 
 Lightweight desktop application and Windows system utility launcher for Windows 10/11, built with Python 3.8+ and Tkinter (tk + ttk). 100% standard library — zero third-party pip dependencies.
 
-Current release: **v1.0.0-beta.4 (2026-12-24, v17 branch)**.
+Current release: **v1.0.0-beta.5 (2026-12-25, v18 branch)**.
 
 ## Key Features
 
@@ -36,7 +36,7 @@ Current release: **v1.0.0-beta.4 (2026-12-24, v17 branch)**.
   - System Properties (`sysdm.cpl`)
   - Display Settings (`ms-settings:display`)
 - Launching programs, files and URLs with **UAC** (elevation) support.
-- **3 themes**: "Default Windows", "Day", "Night".
+- **3 themes** based on Forest-ttk-theme: "Default Windows" (`forest-light`), "Day" (custom `forest-day` theme), "Night" (`forest-dark`); modern controls `ttk.Button`, `Accent.TButton`, `ttk.Entry`, `ttk.Checkbutton`; separate accent colors for the UI and for icons/links (`icon_accent`).
 - Multilingual UI: RU/EN plus up to **16 custom languages** via `localization.json`.
 - Minimize to system **tray** and start with Windows (autostart).
 
@@ -49,19 +49,28 @@ Download **LauncherPPK.exe** from the [Releases](../../releases) page and run it
 ### Option 2 — run from source
 
 ```
-python main_v17.py
+python main_v18.py
 ```
 
 Requirements: Windows 10/11, Python 3.8+, standard library and tkinter only (no third-party pip packages).
 
 ## Project Structure
 
-- `main_v17.py` — entry point, main application window (current v17 module branch)
-- `core_v17.py` — business logic (no Tkinter)
-- `dialogs_v17.py` — dialog windows
+- `main_v18.py` — entry point, main application window (current v18 module branch)
+- `core_v18.py` — business logic (no Tkinter)
+- `dialogs_v18.py` — dialog windows
 - `assets/launcher.ico` — application icon (window and system tray)
+- `assets/themes/` — Forest-ttk-theme theme files (`forest-light.tcl`, `forest-day.tcl`, `forest-dark.tcl`) and the license text `LICENSE_Forest.txt`
 - `LauncherPPK.spec` — PyInstaller build specification (single-file portable EXE)
 - `config.json` — personal user settings file (not stored in the repository)
+
+## What's New in v1.0.0-beta.5 (2026-12-25, v18 branch)
+
+- **New interface based on Forest-ttk-theme**: three themes — "Default Windows" (`forest-light`), "Day" (custom `forest-day` theme, derived from forest-light and adapted for the project) and "Night" (`forest-dark`).
+- **Modern ttk controls**: `ttk.Button` and accent `Accent.TButton` buttons, `ttk.Entry` input fields, `ttk.Checkbutton` checkboxes — a consistent look across all themes.
+- **Separated accent colors**: a dedicated `icon_accent` color for icons and links, independent of the UI accent color — icons are no longer "repainted" to match the button accent.
+- **Adaptive assignment dialog**: when the "URL" type is selected, the launch arguments and "Run as administrator" fields are hidden automatically (not applicable to URLs) and reappear when a file/program type is selected.
+- Transition to modules `main_v18.py` / `core_v18.py` / `dialogs_v18.py`; the standalone EXE build now bundles the theme folder `assets/themes` (datas in `LauncherPPK.spec`).
 
 ## What's New in v1.0.0-beta.4 (2026-12-24)
 
@@ -78,3 +87,7 @@ Requirements: Windows 10/11, Python 3.8+, standard library and tkinter only (no 
 - Native Windows icons for `.exe`, `.lnk`, `.ico` files and folders are extracted via WinAPI (`ctypes` + `struct` + `zlib`, COM initialized without third-party libraries).
 - Buttons flagged "Run as administrator" get a compact graphical 4-color UAC shield icon instead of text suffixes "[Admin]" / "[Адм.]".
 - Standalone `LauncherPPK.exe` built via `LauncherPPK.spec` (PyInstaller, one file).
+
+## Third-Party Components & Licenses
+
+- **Forest-ttk-theme** (author: [rdbende](https://github.com/rdbende), **MIT** license) — theme files `forest-light.tcl` and `forest-dark.tcl`, plus the custom `forest-day.tcl` theme derived from forest-light. Used as data (`.tcl` files); no third-party pip packages are installed. The full license text is preserved in `assets/themes/LICENSE_Forest.txt`.
