@@ -457,7 +457,10 @@ THEMES: Dict[str, Dict[str, str]] = {
         "border_focus": "#217346",
         "fg": "#EEEEEE",
         "fg_muted": "#B5B5B5",
-        "fg_disabled": "#7A7A7A",
+        # Сборка 18: fg_disabled осветлён (#7A7A7A → #9A9A9A) — на
+        # тёмно-сером фоне кнопок forest-dark (#3A3A3A) старый цвет
+        # был нечитаем, например у disabled-кнопки «Обзор...».
+        "fg_disabled": "#9A9A9A",
         "fg_error": "#F27066",
         "accent": "#217346",
         "accent_fg": "#FFFFFF",
@@ -534,6 +537,19 @@ def apply_ttk_theme(root, theme_key: str) -> str:
         font=("Segoe UI", 9),
     )
     style.configure("TButton", padding=(10, 4))
+
+    # Сборка 18: явный маппинг цвета текста неактивных кнопок
+    # (state="disabled", например «Обзор...» в AssignDialog) —
+    # в тёмной теме forest-dark дефолтный disabled-цвет темы
+    # был нечитаем на тёмно-сером фоне кнопки.
+    style.map(
+        "TButton",
+        foreground=[("disabled", theme_cfg["fg_disabled"])],
+    )
+    style.map(
+        "Accent.TButton",
+        foreground=[("disabled", theme_cfg["fg_disabled"])],
+    )
     style.configure(
         "TCheckbutton",
         background=theme_cfg["bg"],

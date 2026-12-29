@@ -20,3 +20,5 @@ bug_*.jpg
 bug_*.png
 .vs/
 .vscode/
+_tmp_test.py
+Test_Results/
