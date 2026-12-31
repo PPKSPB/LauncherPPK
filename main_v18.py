@@ -33,7 +33,6 @@ LauncherPPK v18 — главный модуль приложения (main_v18.p
 import os
 import random
 import sys
-import time
 import tkinter as tk
 from tkinter import filedialog
 from tkinter import font as tkfont
@@ -436,429 +435,6 @@ class GridTile:
         self.on_right_click(self.index, event.x_root, event.y_root)
 
 
-class ThemedPopupMenu:
-    """Сборка 18: кастомное темизированное всплывающее меню на tk.Toplevel.
-
-    Замена нативному tk.Menu: нативное меню в Windows рисует неактивные
-    пункты уродливым 3D-тиснением текста, поэтому меню «Настройки ▾»
-    реализовано как компактное окно (overrideredirect + topmost, стиль
-    единый с плавающей плашкой перетаскивания и всплывающими списками
-    диалогов) в цветах активной темы из THEMES:
-
-    - обычные пункты, пункты с галочкой (✓ слева при checked=True),
-      горизонтальные разделители и вложенные подменю (индикатор ▸ справа);
-    - неактивный пункт (enabled=False) рисуется гладким цветом fg_disabled,
-      не подсвечивается при наведении и полностью игнорирует клики (меню
-      при клике по нему не закрывается);
-    - отпускание ЛКМ внутри активного пункта (как в нативных меню
-      Windows: <ButtonRelease-1> с проверкой, что курсор в пределах
-      строки) вызывает его callback, после чего меню
-      и все открытые подменю закрываются; событие нажатия <Button-1>
-      строкой НЕ поглощается, поэтому связка press+release целиком
-      остаётся внутри окна меню и не «проваливается» в плитку сетки;
-    - подменю открываются при наведении курсора на родительский пункт;
-      если справа не хватает места на экране (winfo_screenwidth()),
-      подменю открывается слева от родительского меню;
-    - меню закрывается кликом в любое место за пределами меню и его
-      подменю (глобальный bind_all("<Button-1>") с проверкой попадания
-      экранных координат клика в прямоугольники всех окон меню и
-      подменю; закрытие выполняется с отсрочкой OUTSIDE_CLOSE_DELAY_MS,
-      чтобы <ButtonRelease-1> не «провалился» в плитку сетки под меню —
-      запуск плиток блокируется на TILE_GUARD_SEC после закрытия),
-      нажатием Esc и при потере фокуса главного окна, если курсор не
-      находится внутри меню (LauncherApp._on_focus_out);
-    """
-
-    ROW_PADX = 12          # горизонтальный отступ текста пункта
-    ROW_PADY = 5           # вертикальный отступ пункта
-    CHECK_MARK = "✓"
-    SUBMENU_MARK = "▸"
-    CHECK_COL_WIDTH = 2    # ширина колонки галочки (в символах)
-    SEP_PADX = 6           # отступ разделителя от краёв
-    SUBMENU_GAP = 12       # зазор перед индикатором ▸
-    OUTSIDE_CLOSE_DELAY_MS = 60  # отсрочка закрытия при клике вне меню
-    TILE_GUARD_SEC = 0.35         # блокировка запуска плитки после закрытия
-    # Монохронная метка последнего закрытия меню (общая для всех
-    # экземпляров): используется GridTile/LauncherApp для подавления
-    # случайного запуска плитки кликом, «провалившимся» после закрытия
-    LAST_CLOSE_MONO: float = 0.0
-
-    def __init__(self, master: tk.Misc, theme: Dict[str, str], font: Any = FONT_TOP) -> None:
-        self._master = master
-        self._theme = theme
-        self._font = font
-        self._entries: List[Dict[str, Any]] = []
-        self._win: Optional[tk.Toplevel] = None
-        self._open_subs: List["ThemedPopupMenu"] = []
-        self._root_menu: Optional["ThemedPopupMenu"] = None
-        self._close_after_id: Optional[str] = None
-
-    # ---- Построение меню (вызывается до popup()) ----
-
-    def add_command(self, label: str, command: Optional[Any] = None, enabled: bool = True) -> None:
-        """Обычный пункт меню."""
-        self._entries.append(
-            {"kind": "command", "label": label, "command": command, "enabled": enabled}
-        )
-
-    def add_check(
-        self,
-        label: str,
-        checked: bool = False,
-        command: Optional[Any] = None,
-        enabled: bool = True,
-        variable: Optional[Any] = None,
-        value: Optional[Any] = None,
-        onvalue: Any = True,
-        offvalue: Any = False,
-    ) -> None:
-        """Пункт с галочкой (✓ слева при checked=True).
-
-        Сборка 18 (исправление): поддержка привязанной переменной
-        (tk.BooleanVar / tk.StringVar / tk.IntVar) — аналог нативных
-        checkbutton / radiobutton:
-        - если variable задана, состояние «галочки» при отрисовке берётся
-          из неё: для радио-пункта со значением value — variable.get() == value,
-          для чекбокса — bool(variable.get()); иначе используется флаг checked;
-        - по клику _invoke ПЕРЕД вызовом callback переключает переменную
-          (радио — variable.set(value), чекбокс — инверсия текущего значения).
-        """
-        self._entries.append(
-            {"kind": "check", "label": label, "checked": checked,
-             "command": command, "enabled": enabled,
-             "variable": variable, "value": value,
-             "onvalue": onvalue, "offvalue": offvalue}
-        )
-
-    def add_separator(self) -> None:
-        """Горизонтальный разделитель."""
-        self._entries.append({"kind": "separator"})
-
-    def add_submenu(self, label: str, build: Any) -> None:
-        """Вложенное подменю: build — функция, возвращающая новый ThemedPopupMenu."""
-        self._entries.append({"kind": "submenu", "label": label, "build": build})
-
-    @property
-    def is_open(self) -> bool:
-        """True, если окно меню сейчас открыто."""
-        return self._win is not None
-
-    # ---- Показ и закрытие ----
-
-    def popup(self, x: int, y: int) -> None:
-        """Показывает меню в заданных экранных координатах."""
-        if self._win is not None:
-            return
-        self._win = self._create_window()
-        self._win.update_idletasks()
-        self._win.geometry(f"+{max(0, x)}+{max(0, y)}")
-        self._install_close_bindings()
-
-    def close(self) -> None:
-        """Закрывает меню и все открытые подменю (безопасно повторять)."""
-        if self._win is None:
-            return
-        # Отмена отложенного закрытия (клик вне меню), если оно ещё не сработало
-        if self._close_after_id is not None:
-            try:
-                self._master.after_cancel(self._close_after_id)
-            except Exception:
-                pass
-            self._close_after_id = None
-        self._close_submenus()
-        try:
-            self._master.unbind_all("<Button-1>")
-            self._master.unbind_all("<Escape>")
-        except Exception:
-            pass
-        self._destroy_window()
-        # Метка для блокировки случайного запуска плитки под меню
-        ThemedPopupMenu.LAST_CLOSE_MONO = time.monotonic()
-
-    def _create_window(self) -> tk.Toplevel:
-        t = self._theme
-        win = tk.Toplevel(self._master)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        # Тонкая одноппиксельная рамка в цвете темы (единый стиль с плашкой)
-        win.configure(bg=t["border"], padx=1, pady=1)
-        frame = tk.Frame(win, bg=t["popup_bg"])
-        frame.pack(fill="both", expand=True)
-        for entry in self._entries:
-            self._add_row(frame, entry)
-        return win
-
-    def _popup_next_to(self, parent_win: tk.Toplevel, y_root: int) -> None:
-        """Показывает подменю рядом с родительским (справа либо слева)."""
-        self._win = self._create_window()
-        self._win.update_idletasks()
-        w = self._win.winfo_reqwidth()
-        h = self._win.winfo_reqheight()
-        px = parent_win.winfo_rootx()
-        pw = parent_win.winfo_width()
-        x = px + pw
-        screen_w = self._win.winfo_screenwidth()
-        if x + w > screen_w:
-            # Справа не хватает места — открываем слева от родительского меню
-            x = px - w
-        y = y_root - 4
-        screen_h = self._win.winfo_screenheight()
-        if y + h > screen_h:
-            y = max(0, screen_h - h)
-        self._win.geometry(f"+{max(0, x)}+{max(0, y)}")
-
-    def _install_close_bindings(self) -> None:
-        self._master.bind_all("<Button-1>", self._on_global_click)
-        self._master.bind_all("<Escape>", lambda _e: self.close())
-
-    def _menu_windows(self) -> List[tk.Toplevel]:
-        """Все живые окна меню: само меню и все открытые подменю."""
-        wins: List[tk.Toplevel] = []
-        if self._win is not None:
-            wins.append(self._win)
-        for sub in self._open_subs:
-            if sub._win is not None:
-                wins.append(sub._win)
-        return wins
-
-    def _is_point_inside_menu(self, x_root: int, y_root: int) -> bool:
-        """True, если точка в экранных координатах попадает в любое окно меню
-        (само меню или хотя бы одно открытое подменю)."""
-        for win in self._menu_windows():
-            try:
-                rx = win.winfo_rootx()
-                ry = win.winfo_rooty()
-                rw = win.winfo_width()
-                rh = win.winfo_height()
-            except tk.TclError:
-                continue
-            if rx <= x_root <= rx + rw and ry <= y_root <= ry + rh:
-                return True
-        return False
-
-    def _is_point_inside_row(self, row: tk.Widget, x_root: int, y_root: int) -> bool:
-        """True, если точка в экранных координатах попадает в прямоугольник
-        строки меню (используется при обработке <ButtonRelease-1>)."""
-        try:
-            rx = row.winfo_rootx()
-            ry = row.winfo_rooty()
-            rw = row.winfo_width()
-            rh = row.winfo_height()
-        except tk.TclError:
-            return False
-        return rx <= x_root <= rx + rw and ry <= y_root <= ry + rh
-
-    def contains_pointer(self) -> bool:
-        """True, если курсор сейчас внутри меню или его подменю."""
-        try:
-            px = self._master.winfo_pointerx()
-            py = self._master.winfo_pointery()
-        except tk.TclError:
-            return False
-        return self._is_point_inside_menu(px, py)
-
-    def _delayed_close(self) -> None:
-        """Отложенное закрытие меню после клика вне его окон."""
-        self._close_after_id = None
-        self.close()
-
-    def _on_global_click(self, event: tk.Event) -> None:
-        """Клик вне меню и его подменю закрывает меню.
-
-        Проверка попадания выполняется по ЭКРАННЫМ координатам клика
-        (x_root/y_root) относительно прямоугольников всех окон меню —
-        проверка через event.widget ненадёжна для окон overrideredirect.
-        Клик внутрь меню/подменю меню НЕ закрывает (по активному пункту
-        срабатывает его callback в привязке строки до этого обработчика).
-        Клик снаружи закрывает меню с небольшой отсрочкой, а метка
-        LAST_CLOSE_MONO блокирует случайный запуск плитки сетки,
-        в которую «проваливается» <ButtonRelease-1> после закрытия.
-        """
-        if self._win is None:
-            return
-        if self._is_point_inside_menu(event.x_root, event.y_root):
-            return
-        if self._close_after_id is None:
-            self._close_after_id = self._master.after(
-                self.OUTSIDE_CLOSE_DELAY_MS, self._delayed_close
-            )
-
-    def _close_submenus(self) -> None:
-        for sub in list(self._open_subs):
-            sub._destroy_window()
-        self._open_subs.clear()
-
-    def _destroy_window(self) -> None:
-        if self._win is not None:
-            try:
-                self._win.destroy()
-            except tk.TclError:
-                pass
-            self._win = None
-
-    # ---- Отрисовка пунктов ----
-
-    def _add_row(self, parent: tk.Frame, entry: Dict[str, Any]) -> None:
-        t = self._theme
-        if entry["kind"] == "separator":
-            tk.Frame(parent, height=1, bg=t["border"]).pack(
-                fill="x", padx=self.SEP_PADX, pady=3
-            )
-            return
-        enabled = bool(entry.get("enabled", True))
-        fg = t["fg"] if enabled else t["fg_disabled"]
-        row = tk.Frame(parent, bg=t["popup_bg"])
-        row.pack(fill="x")
-        inner = tk.Frame(row, bg=t["popup_bg"], padx=self.ROW_PADX, pady=self.ROW_PADY)
-        inner.pack(fill="x")
-        if entry["kind"] == "check":
-            checked = self._entry_checked(entry)
-            tk.Label(
-                inner,
-                text=self.CHECK_MARK if checked else "",
-                width=self.CHECK_COL_WIDTH,
-                anchor="w",
-                bg=t["popup_bg"],
-                fg=t["accent"] if checked else t["popup_bg"],
-                font=self._font,
-            ).pack(side="left")
-        tk.Label(
-            inner,
-            text=entry["label"],
-            anchor="w",
-            bg=t["popup_bg"],
-            fg=fg,
-            font=self._font,
-        ).pack(side="left", fill="x", expand=True)
-        if entry["kind"] == "submenu":
-            tk.Label(
-                inner,
-                text=self.SUBMENU_MARK,
-                anchor="e",
-                bg=t["popup_bg"],
-                fg=fg,
-                font=self._font,
-            ).pack(side="right", padx=(self.SUBMENU_GAP, 0))
-        if enabled:
-            self._bind_row(row, entry)
-        else:
-            # Неактивный пункт: гладкий fg_disabled, без наведения,
-            # клик полностью игнорируется (меню не закрывается)
-            self._bind_tree(row, "<Button-1>", lambda _e: None)
-
-    def _bind_row(self, row: tk.Frame, entry: Dict[str, Any]) -> None:
-        def on_enter(event: tk.Event) -> None:
-            self._set_row_bg(row, self._theme["popup_hover"])
-            if entry["kind"] == "submenu":
-                self._show_submenu(row, entry, event.y_root)
-
-        def on_leave(_event: tk.Event) -> None:
-            self._set_row_bg(row, self._theme["popup_bg"])
-
-        def on_release(event: tk.Event) -> None:
-            # Сборка 18 (исправление проваливания клика): выбор пункта
-            # выполняется по ОТПУСКАНИЮ кнопки (как в нативных меню
-            # Windows), причём только если курсор при отпускании остаётся
-            # в пределах строки. Событие <ButtonRelease-1> поглощается
-            # самим меню и не «проваливается» в плитку сетки под ним.
-            if not self._is_point_inside_row(row, event.x_root, event.y_root):
-                return
-            self._invoke(entry)
-
-        self._bind_tree(row, "<Enter>", on_enter)
-        self._bind_tree(row, "<Leave>", on_leave)
-        self._bind_tree(row, "<ButtonRelease-1>", on_release)
-
-    def _show_submenu(self, row: tk.Frame, entry: Dict[str, Any], y_root: int) -> None:
-        """Открывает подменю при наведении (повторно не пересоздаёт)."""
-        if self._win is None:
-            return
-        existing = getattr(row, "_sub_menu", None)
-        if existing is not None and existing.is_open:
-            return
-        self._close_submenus()
-        sub: ThemedPopupMenu = entry["build"]()
-        sub._root_menu = self
-        sub._popup_next_to(self._win, y_root)
-        row._sub_menu = sub
-        self._open_subs.append(sub)
-
-    def _entry_checked(self, entry: Dict[str, Any]) -> bool:
-        """Состояние «галочки» пункта: из привязанной переменной, если
-        она задана, иначе — из флага checked."""
-        variable = entry.get("variable")
-        if variable is not None:
-            try:
-                value = entry.get("value")
-                if value is not None:
-                    # Радио-пункт: галочка у пункта, равного значению value
-                    return bool(variable.get() == value)
-                return bool(variable.get())
-            except (tk.TclError, AttributeError):
-                pass
-        return bool(entry.get("checked"))
-
-    def _set_entry_variable(self, entry: Dict[str, Any]) -> None:
-        """Переключает привязанную переменную пункта ПЕРЕД вызовом callback
-        (аналог автоматического изменения переменной нативным
-        tk.Menu.add_checkbutton / add_radiobutton)."""
-        variable = entry.get("variable")
-        if variable is None:
-            return
-        value = entry.get("value")
-        try:
-            if value is not None:
-                # Радио-пункт (StringVar/IntVar): фиксируем значение пункта
-                variable.set(value)
-            elif isinstance(variable, tk.BooleanVar):
-                variable.set(not bool(variable.get()))
-            elif isinstance(variable, (tk.IntVar, tk.DoubleVar)):
-                variable.set(0 if variable.get() else 1)
-            elif isinstance(variable, tk.StringVar):
-                # Чекбокс на строковой переменной: onvalue/offvalue
-                onvalue = entry.get("onvalue", True)
-                offvalue = entry.get("offvalue", False)
-                variable.set(onvalue if variable.get() == offvalue else offvalue)
-            else:
-                variable.set(not variable.get())
-        except (tk.TclError, AttributeError, TypeError):
-            pass
-
-    def _invoke(self, entry: Dict[str, Any]) -> None:
-        """Клик по активному пункту: переключение переменной, закрытие
-        меню и подменю, затем вызов callback."""
-        command = entry.get("command")
-        root_menu = self._root_menu if self._root_menu is not None else self
-        # Сборка 18 (исправление): обработчики читают уже ПЕРЕКЛЮЧЁННУЮ
-        # переменную (как при нативном checkbutton/radiobutton)
-        self._set_entry_variable(entry)
-        # Сборка 18 (исправление бага наложения): закрываем меню и все
-        # подменю ДО вызова callback — иначе окна Toplevel меню с
-        # -topmost остаются поверх модального диалога (например,
-        # «Добавить свой...» в подменю «Язык» или «О программе»)
-        root_menu.close()
-        if command is not None:
-            command()
-
-    # ---- Утилиты ----
-
-    def _set_row_bg(self, row: tk.Frame, color: str) -> None:
-        def apply_bg(widget: tk.Widget) -> None:
-            try:
-                widget.configure(bg=color)
-            except tk.TclError:
-                pass
-            for child in widget.winfo_children():
-                apply_bg(child)
-        apply_bg(row)
-
-    def _bind_tree(self, widget: tk.Widget, sequence: str, func: Any) -> None:
-        """Привязывает событие к виджету и всем его потомкам."""
-        widget.bind(sequence, func)
-        for child in widget.winfo_children():
-            self._bind_tree(child, sequence, func)
-
-
 class LauncherApp:
     """Главное окно приложения LauncherPPK (ветка v14)."""
 
@@ -981,10 +557,8 @@ class LauncherApp:
         # Сборка 13.003: безопасная отмена перетаскивания — Esc, потеря
         # фокуса окна и нажатие на кнопку «Опции ▾»
         self.root.bind("<Escape>", self._on_escape_press)
-        # Сборка 18: потеря фокуса — отмена перетаскивания и закрытие
-        # всплывающего меню «Настройки» (ThemedPopupMenu)
-        self.root.bind("<FocusOut>", self._on_focus_out)
-        self.options_btn.bind("<ButtonPress-1>", self._on_options_btn_press)
+        self.root.bind("<FocusOut>", lambda _e: self._cancel_drag())
+        self.options_btn.bind("<ButtonPress-1>", lambda _e: self._cancel_drag())
 
         # Сборка 13.005: опрос именованного события активации от второй копии
         self._start_activate_event_polling()
@@ -1017,10 +591,7 @@ class LauncherApp:
         # («Настройки ▾» в ru / «Settings ▾» в en). Ширина кнопки
         # пересчитывается автоматически; при смене языка обновляется в
         # _apply_language() вместе с отступами области подсказок.
-        # Сборка 18: обычный tk.Button вместо tk.Menubutton — у Menubutton
-        # в tkinter нет опции command (ошибка «unknown option "-command"»),
-        # а кастомное меню ThemedPopupMenu открывается по клику самими
-        self.options_btn = tk.Button(
+        self.options_btn = tk.Menubutton(
             self.top_bar,
             text=f"{self.tr('menu.settings')} ▾",
             font=FONT_TOP,
@@ -1029,15 +600,11 @@ class LauncherApp:
             padx=5,
             pady=2,
             cursor="hand2",
-            command=self._on_options_button_click,
         )
         self.options_btn.pack(side="left")
 
-        # Сборка 18: меню «Настройки ▾» — кастомное всплывающее меню
-        # ThemedPopupMenu (tk.Toplevel с overrideredirect) вместо
-        # нативного tk.Menu; открывается по клику и закрывается повторным
-        self._options_popup: Optional[ThemedPopupMenu] = None
-        self._options_btn_suppress = False
+        self.options_menu = tk.Menu(self.options_btn, tearoff=0, font=FONT_TOP)
+        self.options_btn.configure(menu=self.options_menu)
 
         # Переменные состояния пунктов меню (создаются один раз и
         # переживают перестроение меню при смене языка)
@@ -1093,183 +660,97 @@ class LauncherApp:
         self.context_menu = tk.Menu(self.root, tearoff=0, font=FONT_TOP)
     def _build_options_menu(self) -> None:
         """
-        Перестраивает структуру меню «Настройки ▾» на активном языке.
+        Перестраивает меню «Настройки ▾» и все подменю на активном языке.
 
-        Сборка 18: меню отрисовывается кастомным ThemedPopupMenu
-        (tk.Toplevel), а структура перестраивается при каждом открытии
-        меню — галочки, активность пунктов и локализованные подписи
-        всегда актуальны. Переменные состояния (grid_var / theme_var /
-        language_var / BooleanVar-флаги «Windows») сохраняются между
-        перестроениями.
+        Сборка 14.002: метод вызывается при создании окна и при каждой смене
+        языка (мгновенное переключение без перезапуска). Состояния пунктов
+        (grid_var / theme_var / language_var / BooleanVar-флаги «Windows»)
+        сохраняются между перестроениями; подменю создаются заново, поэтому
+        цвета тем применяются в _apply_theme() после перестроения.
         """
-        spec: List[Dict[str, Any]] = []
+        self.options_menu.delete(0, "end")
+
         # Подменю «Размер сетки»
-        spec.append({"kind": "submenu", "label": self.tr("menu.grid_size"),
-                     "build": self._build_grid_menu})
-        # Подменю «Тема оформления»
-        spec.append({"kind": "submenu", "label": self.tr("menu.theme"),
-                     "build": self._build_theme_menu})
-        # Подменю «Windows»: трей, позиция окна и автозапуск
-        spec.append({"kind": "submenu", "label": self.tr("menu.windows"),
-                     "build": self._build_windows_menu})
-        # Подменю «Язык» (сборка 14.002): все валидные языки из
-        # localization.json (не более MAX_LANGUAGES)
-        spec.append({"kind": "submenu", "label": self.tr("menu.language"),
-                     "build": self._build_language_menu})
-        spec.append({"kind": "separator"})
-        spec.append({"kind": "command", "label": self.tr("menu.export"),
-                     "command": self._on_export_config})
-        spec.append({"kind": "command", "label": self.tr("menu.import"),
-                     "command": self._on_import_config})
-        spec.append({"kind": "separator"})
-        spec.append({"kind": "command", "label": self.tr("menu.about"),
-                     "command": self._on_about})
-        spec.append({"kind": "separator"})
-        spec.append({"kind": "command", "label": self.tr("menu.exit"),
-                     "command": self._quit_app})
-        self._options_spec = spec
-
-    def _new_popup_menu(self) -> ThemedPopupMenu:
-        """Создаёт всплывающее меню в цветах активной темы."""
-        return ThemedPopupMenu(self.root, self.theme, FONT_TOP)
-
-    def _build_grid_menu(self) -> ThemedPopupMenu:
-        menu = self._new_popup_menu()
-        current = self.grid_var.get()
+        self.grid_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
         for size in range(MIN_GRID, MAX_GRID + 1):
-            value = f"{size}x{size}"
-            menu.add_check(
-                self.tr("grid.size", rows=size, cols=size),
-                checked=value == current,
-                command=lambda r=size, c=size: self._on_change_grid(r, c),
-                # Радио-пункт: галочка из grid_var, по клику _invoke
-                # устанавливает grid_var в значение пункта до callback
+            self.grid_menu.add_radiobutton(
+                label=self.tr("grid.size", rows=size, cols=size),
                 variable=self.grid_var,
-                value=value,
+                value=f"{size}x{size}",
+                command=lambda r=size, c=size: self._on_change_grid(r, c),
             )
-        return menu
 
-    def _build_theme_menu(self) -> ThemedPopupMenu:
-        menu = self._new_popup_menu()
-        current = self.theme_var.get()
+        # Подменю «Тема оформления»
+        self.theme_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
         for t_key in THEMES:
-            menu.add_check(
-                self.tr("theme." + t_key),
-                checked=current == t_key,
-                command=lambda k=t_key: self._on_change_theme(k),
-                # Радио-пункт: галочка из theme_var, по клику _invoke
-                # устанавливает theme_var в значение пункта до callback
+            self.theme_menu.add_radiobutton(
+                label=self.tr("theme." + t_key),
                 variable=self.theme_var,
                 value=t_key,
+                command=lambda k=t_key: self._on_change_theme(k),
             )
-        return menu
 
-    def _build_windows_menu(self) -> ThemedPopupMenu:
-        menu = self._new_popup_menu()
-        # Чекбоксы BooleanVar: галочка берётся из переменной, а по клику
-        # _invoke инвертирует её ПЕРЕД вызовом callback — обработчики
-        # читают уже новое значение (как при нативном checkbutton)
-        menu.add_check(
-            self.tr("windows.minimize_to_tray"),
-            command=self._on_toggle_minimize_to_tray,
+        # Подменю «Windows»: трей, позиция окна и автозапуск
+        self.windows_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.minimize_to_tray"),
             variable=self.minimize_to_tray_var,
+            command=self._on_toggle_minimize_to_tray,
         )
-        menu.add_check(
-            self.tr("windows.remember_pos"),
-            command=self._on_toggle_remember_window_pos,
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.remember_pos"),
             variable=self.remember_window_pos_var,
+            command=self._on_toggle_remember_window_pos,
         )
-        menu.add_separator()
-        menu.add_check(
-            self.tr("windows.start_with_windows"),
-            command=self._on_toggle_start_with_windows,
+        self.windows_menu.add_separator()
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.start_with_windows"),
             variable=self.start_with_windows_var,
+            command=self._on_toggle_start_with_windows,
         )
-        # Сборка 18: «Запускать свёрнутым» неактивен при выключенном
-        # автозапуске — гладкий fg_disabled, без наведения, клики игнорируются
-        menu.add_check(
-            self.tr("windows.start_minimized"),
-            command=self._on_toggle_start_minimized,
-            enabled=bool(self.start_with_windows_var.get()),
+        self.windows_menu.add_checkbutton(
+            label=self.tr("windows.start_minimized"),
             variable=self.start_minimized_var,
+            command=self._on_toggle_start_minimized,
         )
-        return menu
+        # Индекс пункта «Запускать свёрнутым» для изменения его состояния
+        self._minimized_item_index = self.windows_menu.index("end")
+        # Восстановление активности пункта после перестроения меню
+        self.windows_menu.entryconfigure(
+            self._minimized_item_index,
+            state="normal" if self.start_with_windows_var.get() else "disabled",
+        )
 
-    def _build_language_menu(self) -> ThemedPopupMenu:
-        menu = self._new_popup_menu()
-        current = self.language_var.get()
+        # Подменю «Язык» (сборка 14.002): радиокнопки всех валидных языков
+        # из localization.json (не более MAX_LANGUAGES); активный язык
+        # отмечается штатной радиокнопкой Tkinter через language_var.
+        self.language_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
         for code in self.localization.available_languages()[:MAX_LANGUAGES]:
-            menu.add_check(
-                self.localization.get_language_name(code),
-                checked=current == code,
-                command=lambda k=code: self._on_change_language(k),
-                # Радио-пункт: галочка из language_var, по клику _invoke
-                # устанавливает language_var в значение пункта до callback
+            self.language_menu.add_radiobutton(
+                label=self.localization.get_language_name(code),
                 variable=self.language_var,
                 value=code,
+                command=lambda k=code: self._on_change_language(k),
             )
         # Сборка 14.004: после списка языков — разделитель и пункт
-        # «Добавить свой…»
-        menu.add_separator()
-        menu.add_command(
-            self.tr("menu.language_add_custom"),
+        # «Добавить свой…» (памятка о добавлении языков через localization.json).
+        self.language_menu.add_separator()
+        self.language_menu.add_command(
+            label=self.tr("menu.language_add_custom"),
             command=self._on_add_custom_language,
         )
-        return menu
 
-    def _on_options_btn_press(self, _event: tk.Event) -> None:
-        """Нажатие «Настройки ▾»: отмена перетаскивания и закрытие меню."""
-        self._cancel_drag()
-        menu = self._options_popup
-        if menu is not None and menu.is_open:
-            menu.close()
-            # Подавление открытия по отпуску кнопки (переключение меню)
-            self._options_btn_suppress = True
-
-    def _on_options_button_click(self) -> None:
-        """Клик «Настройки ▾»: переключение всплывающего меню (открыть/закрыть)."""
-        if self._options_btn_suppress:
-            self._options_btn_suppress = False
-            return
-        menu = self._options_popup
-        if menu is not None and menu.is_open:
-            menu.close()
-            return
-        self._open_options_menu()
-
-    def _on_focus_out(self, _event: tk.Event) -> None:
-        """Потеря фокуса: отмена перетаскивания и закрытие меню «Настройки».
-
-        Сборка 18 (исправление): меню НЕ закрывается, если фокус был
-        передан его собственным окнам (overrideredirect) или курсор
-        находится внутри меню/открытого подменю — иначе клик по пункту
-        меню (в том числе «Выход») уничтожал окно до срабатывания
-        callback строки пункта.
-        """
-        self._cancel_drag()
-        menu = self._options_popup
-        if menu is not None and menu.is_open and not menu.contains_pointer():
-            menu.close()
-
-    def _open_options_menu(self) -> None:
-        """Собирает и показывает всплывающее меню «Настройки ▾» под кнопкой."""
-        self._build_options_menu()
-        menu = self._new_popup_menu()
-        for entry in self._options_spec:
-            kind = entry["kind"]
-            if kind == "separator":
-                menu.add_separator()
-            elif kind == "submenu":
-                menu.add_submenu(entry["label"], entry["build"])
-            else:
-                menu.add_command(
-                    entry["label"],
-                    command=entry.get("command"),
-                    enabled=bool(entry.get("enabled", True)),
-                )
-        btn = self.options_btn
-        menu.popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
-        self._options_popup = menu
+        self.options_menu.add_cascade(label=self.tr("menu.grid_size"), menu=self.grid_menu)
+        self.options_menu.add_cascade(label=self.tr("menu.theme"), menu=self.theme_menu)
+        self.options_menu.add_cascade(label=self.tr("menu.windows"), menu=self.windows_menu)
+        self.options_menu.add_cascade(label=self.tr("menu.language"), menu=self.language_menu)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label=self.tr("menu.export"), command=self._on_export_config)
+        self.options_menu.add_command(label=self.tr("menu.import"), command=self._on_import_config)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label=self.tr("menu.about"), command=self._on_about)
+        self.options_menu.add_separator()
+        self.options_menu.add_command(label=self.tr("menu.exit"), command=self._quit_app)
 
     def _on_change_language(self, lang_code: str) -> None:
         """
@@ -1517,16 +998,21 @@ class LauncherApp:
         if self._hint_item is not None:
             self.hint_canvas.itemconfigure(self._hint_item, fill=t["fg_muted"])
 
-        # Сборка 18: меню «Настройки ▾» теперь кастомный ThemedPopupMenu,
-        # окрашивается при создании в цветах активной темы; нативным меню
-        # остаётся только контекстное меню ПКМ плитки
-        self.context_menu.configure(
-            bg=t["popup_bg"],
-            fg=t["fg"],
-            activebackground=t["popup_hover"],
-            activeforeground=t["fg"],
-            selectcolor=t["accent"],
-        )
+        for menu in (
+            self.options_menu,
+            self.grid_menu,
+            self.theme_menu,
+            self.windows_menu,
+            self.language_menu,
+            self.context_menu,
+        ):
+            menu.configure(
+                bg=t["popup_bg"],
+                fg=t["fg"],
+                activebackground=t["popup_hover"],
+                activeforeground=t["fg"],
+                selectcolor=t["accent"],
+            )
 
         self._refresh_tiles()
 
@@ -1931,27 +1417,20 @@ class LauncherApp:
             # Свёрнутый запуск возможен только вместе с автозапуском
             self.start_minimized_var.set(False)
             self.config["start_minimized"] = False
-        # Сборка 18: активность и цвет пункта «Запускать свёрнутым»
-        # обновляются при следующем открытии меню (ThemedPopupMenu
-        # перестраивается каждый раз при показе)
+            self.windows_menu.entryconfigure(
+                self._minimized_item_index, state="disabled"
+            )
+        else:
+            self.windows_menu.entryconfigure(
+                self._minimized_item_index, state="normal"
+            )
         save_config(self.config)
 
     def _on_toggle_start_minimized(self) -> None:
-        """Переключение «Запускать свёрнутым» с записью в реестр и откатом при ошибке.
-
-        Сборка 18: пункт кликабелен всегда (state="normal", приглушение
-        только цветом fg_disabled), но при выключенном «Запускать с
-        Windows» клик игнорируется: галочка сбрасывается, реестр, конфиг
-        и автозапуск не изменяются.
-        """
-        # Свёрнутый запуск возможен только вместе с автозапуском Windows
-        if not self.start_with_windows_var.get():
-            self.start_minimized_var.set(False)
-            return
+        """Переключение «Запускать свёрнутым» с записью в реестр и откатом при ошибке."""
         minimized = bool(self.start_minimized_var.get())
         ok, err = set_windows_autostart(True, minimized)
         if not ok:
-            # Откат чекбокса: реестр не изменялся
             self.start_minimized_var.set(not minimized)
             # Сборка 12.007: темизированный диалог вместо системного messagebox
             show_message_dialog(
@@ -2095,11 +1574,15 @@ class LauncherApp:
                 localization=self.localization,
             )
 
-        # Обновление чекбоксов подменю «Windows»
+        # Обновление чекбоксов подменю «Windows» и состояния «Запускать свёрнутым»
         self.minimize_to_tray_var.set(bool(self.config.get("minimize_to_tray", False)))
         self.remember_window_pos_var.set(bool(self.config.get("remember_window_pos", False)))
         self.start_with_windows_var.set(enabled)
         self.start_minimized_var.set(minimized)
+        self.windows_menu.entryconfigure(
+            self._minimized_item_index,
+            state="normal" if enabled else "disabled",
+        )
 
         # Сборка 14.002: язык интерфейса из импортированного конфига.
         # Если импортирован валидный язык, применяем его; иначе оставляем
@@ -2161,11 +1644,6 @@ class LauncherApp:
         show_about_dialog(self.root, self.theme_key, localization=self.localization)
 
     def _on_tile_left_click(self, index: int) -> None:
-        # Сборка 18 (исправление): если всплывающее меню закрылось менее
-        # TILE_GUARD_SEC назад, <ButtonRelease-1> «проваливается» в плитку
-        # под курсором — такой случайный запуск подавляется.
-        if time.monotonic() - ThemedPopupMenu.LAST_CLOSE_MONO < ThemedPopupMenu.TILE_GUARD_SEC:
-            return
         slots = self.config["slots"]
         if index >= len(slots):
             return

@@ -12,8 +12,9 @@ LauncherPPK — автоматический UI-аудитор (tests/test_ui_au
   • test_esc_behavior_menus_and_dialogs — послойное закрытие по Esc
     (меню, выпадающий список AssignDialog, диалоги);
   • test_cancel_button_always_rightmost — «Отмена» строго крайняя справа;
-  • test_themed_popup_menu_behavior — неактивный пункт игнорирует клики,
-    активный чекбокс/радио переключает переменную и закрывает меню;
+  • test_native_menu_behavior — меню «Настройки ▾» и контекстное меню
+    плитки — нативные tk.Menu: состояние «Запускать свёрнутым»
+    (disabled/normal), переключение автозапуска и привязка переменных;
   • test_assign_dialog_url_adaptive_fields — скрытие «Аргументов» и UAC
     при выборе типа URL.
 
@@ -406,19 +407,25 @@ class TestUIAudit(IsolatedUITestBase):
                 self.assertEqual(
                     bad, [], f"Непереведённые ключи в главном окне ({lang}): {bad}")
 
-                # 2) Меню «Настройки ▾» и все подменю.
+                # 2) Меню «Настройки ▾» и все подменю (нативные tk.Menu).
                 app._build_options_menu()
                 menu_texts = []
-                for entry in app._options_spec:
-                    if entry["kind"] == "submenu":
-                        menu_texts.append(entry["label"])
-                        submenu = entry["build"]()
-                        menu_texts.extend(
-                            item["label"] for item in submenu._entries
-                            if item.get("label")
-                        )
-                    elif entry["kind"] == "command":
-                        menu_texts.append(entry["label"])
+                for menu in (
+                    app.options_menu,
+                    app.grid_menu,
+                    app.theme_menu,
+                    app.windows_menu,
+                    app.language_menu,
+                ):
+                    last = menu.index("end")
+                    if last is None:
+                        continue
+                    for i in range(last + 1):
+                        if menu.type(i) == "separator":
+                            continue
+                        label = menu.entrycget(i, "label")
+                        if label:
+                            menu_texts.append(label)
                 bad = self._find_raw_keys(menu_texts)
                 self.assertEqual(
                     bad, [], f"Непереведённые ключи в меню «Настройки» ({lang}): {bad}")
@@ -508,17 +515,25 @@ class TestUIAudit(IsolatedUITestBase):
                     str(app.root.cget("bg")).lower(), palette["bg"].lower(),
                     "Фон главного окна не соответствует теме {}".format(key))
 
-                # ThemedPopupMenu окрашен в цвета темы (popup_bg).
-                menu = main_v18.ThemedPopupMenu(self.root, palette)
-                menu.add_command("Аудит пункта")
-                menu.popup(60, 60)
-                self.root.update()
-                self.assertTrue(menu.is_open, "Всплывающее меню не открылось")
-                inner = menu._win.winfo_children()[0]
-                self.assertEqual(
-                    str(inner.cget("bg")).lower(), palette["popup_bg"].lower(),
-                    "Фон меню не соответствует popup_bg темы {}".format(key))
-                menu.close()
+                # Нативные меню (tk.Menu) окрашены в цвета темы.
+                for menu in (
+                    app.options_menu,
+                    app.grid_menu,
+                    app.theme_menu,
+                    app.windows_menu,
+                    app.language_menu,
+                    app.context_menu,
+                ):
+                    self.assertEqual(
+                        str(menu.cget("bg")).lower(), palette["popup_bg"].lower(),
+                        "Фон меню не соответствует popup_bg темы {}".format(key))
+                    self.assertEqual(
+                        str(menu.cget("activebackground")).lower(),
+                        palette["popup_hover"].lower(),
+                        "Активный фон меню не соответствует popup_hover темы {}".format(key))
+                    self.assertEqual(
+                        str(menu.cget("selectcolor")).lower(), palette["accent"].lower(),
+                        "Selectcolor меню не соответствует accent темы {}".format(key))
 
                 # Диалог подтверждения в цветах темы.
                 results, _ = self._run_modal(
@@ -538,24 +553,24 @@ class TestUIAudit(IsolatedUITestBase):
     # ==================== 3. поведение Esc ====================
 
     def test_esc_behavior_menus_and_dialogs(self):
-        # 1) Esc закрывает открытое ThemedPopupMenu (bind_all "<Escape>").
-        menu = main_v18.ThemedPopupMenu(self.root, core_v18.THEMES["windows"])
-        menu.add_command("Аудит Esc")
-        self.root.deiconify()
+        # 1) Меню «Настройки ▾» и контекстное меню плитки — нативные
+        # tk.Menu: их Esc-закрытие обеспечивается внутренним grab самого
+        # Tk (синтетическими клавишными событиями не проверяется), поэтому
+        # здесь — структурная проверка нативности и каскадов меню.
+        app = self._make_app()
         self.root.update()
-        menu.popup(120, 120)
-        self.root.update()
-        self.assertTrue(menu.is_open, "Всплывающее меню не открылось")
-        # Имитация нажатия Esc пользователем: клавижное событие Tk
-        # диспатчит только окну с фокусом, поэтому фокус перехватывается
-        # на root и событие генерируется на нём (bind_all("<Escape>")
-        # ThemedPopupMenu действует на все виджеты интерпретатора).
-        self.root.focus_force()
-        self.root.update()
-        self.root.event_generate("<Escape>")
-        self.root.update()
-        self.assertFalse(menu.is_open, "Esc не закрыл всплывающее меню")
-        menu.close()
+        self.assertIsInstance(app.options_menu, tk.Menu)
+        self.assertIsInstance(app.context_menu, tk.Menu)
+        last = app.options_menu.index("end")
+        self.assertIsNotNone(last, "Меню «Настройки ▾» пустое")
+        cascade_labels = [
+            app.options_menu.entrycget(i, "label")
+            for i in range(last + 1)
+            if app.options_menu.type(i) == "cascade"
+        ]
+        self.assertEqual(
+            len(cascade_labels), 4,
+            "В меню «Настройки ▾» ожидалось 4 подменю (сетка/тема/Windows/язык)")
         self.root.withdraw()
         self.root.update()
 
@@ -684,85 +699,69 @@ class TestUIAudit(IsolatedUITestBase):
         )
         self._assert_results(results)
 
-    # ==================== 5. поведение ThemedPopupMenu ====================
+    # ==================== 5. поведение нативных меню (tk.Menu) ====================
 
-    def test_themed_popup_menu_behavior(self):
+    def test_native_menu_behavior(self):
         app = self._make_app()
         self.root.update()
-        minimized_label = app.tr("windows.start_minimized")
 
-        # 1) Автозапуск выключен — «Запускать свёрнутым» enabled=False.
+        # 1) Меню «Настройки ▾» и контекстное меню плитки — нативные tk.Menu.
+        self.assertIsInstance(app.options_menu, tk.Menu)
+        self.assertIsInstance(app.grid_menu, tk.Menu)
+        self.assertIsInstance(app.theme_menu, tk.Menu)
+        self.assertIsInstance(app.windows_menu, tk.Menu)
+        self.assertIsInstance(app.language_menu, tk.Menu)
+        self.assertIsInstance(app.context_menu, tk.Menu)
+
+        # 2) Автозапуск выключен — «Запускать свёрнутым» state="disabled".
         app.start_with_windows_var.set(False)
-        menu = app._build_windows_menu()
-        entry = next(
-            (item for item in menu._entries
-             if item.get("label") == minimized_label), None)
-        self.assertIsNotNone(entry, "Пункт «Запускать свёрнутым» не найден")
-        self.assertFalse(
-            entry["enabled"],
+        app._build_options_menu()
+        idx = app._minimized_item_index
+        self.assertEqual(app.windows_menu.type(idx), "checkbutton")
+        self.assertEqual(
+            app.windows_menu.entrycget(idx, "label"),
+            app.tr("windows.start_minimized"))
+        self.assertEqual(
+            app.windows_menu.entrycget(idx, "state"), "disabled",
             "«Запускать свёрнутым» активен при выключенном автозапуске")
 
-        # Клик по неактивному пункту игнорируется — меню НЕ закрывается.
-        menu.popup(150, 150)
-        self.root.update()
-        label = self._find_label(menu._win, minimized_label)
-        self.assertIsNotNone(label, "Надпись неактивного пункта не найдена")
-        self._click_widget_center(label)
-        self._pump(0.3)  # ждём возможного отложенного закрытия
-        self.assertTrue(
-            menu.is_open, "Меню закрылось при клике по неактивному пункту")
-        menu.close()
-
-        # 2) Автозапуск включён — пункт активен; клик переключает
-        #    BooleanVar и закрывает меню.
+        # 3) Автозапуск включён: переключение делает сам checkbutton
+        #    (BooleanVar), затем срабатывает command (реестр замокан) —
+        #    пункт становится активным (state="normal").
         app.start_with_windows_var.set(True)
-        menu2 = app._build_windows_menu()
-        entry2 = next(
-            (item for item in menu2._entries
-             if item.get("label") == minimized_label), None)
-        self.assertIsNotNone(entry2)
-        self.assertTrue(
-            entry2["enabled"],
-            "«Запускать свёрнутым» неактивен при включённом автозапуске")
-        menu2.popup(150, 150)
-        self.root.update()
+        app._on_toggle_start_with_windows()
+        self.assertTrue(app.start_with_windows_var.get())
+        self.assertEqual(app.windows_menu.entrycget(idx, "state"), "normal")
+
+        # 4) «Запускать свёрнутым»: переключение делает checkbutton
+        #    (BooleanVar), затем command — значение сохраняется в конфиг.
         before = bool(app.start_minimized_var.get())
-        label2 = self._find_label(menu2._win, minimized_label)
-        self.assertIsNotNone(label2)
-        self._click_widget_center(label2)
-        self.root.update()
-        self.assertNotEqual(
-            bool(app.start_minimized_var.get()), before,
-            "Клик по чекбоксу не переключил BooleanVar")
-        self.assertFalse(menu2.is_open, "Меню не закрылось после клика по пункту")
-
-        # 3) автономный чекбокс: переключение BooleanVar + закрытие меню.
-        bool_var = tk.BooleanVar(master=self.root, value=False)
-        menu3 = main_v18.ThemedPopupMenu(self.root, core_v18.THEMES["windows"])
-        menu3.add_check("Аудит-чекбокс", variable=bool_var)
-        menu3.popup(200, 200)
-        self.root.update()
-        label3 = self._find_label(menu3._win, "Аудит-чекбокс")
-        self.assertIsNotNone(label3)
-        self._click_widget_center(label3)
-        self.root.update()
-        self.assertTrue(bool_var.get(), "BooleanVar не переключился по клику")
-        self.assertFalse(menu3.is_open, "Меню не закрылось после клика по чекбоксу")
-
-        # 4) автономное радио: StringVar принимает значение пункта.
-        str_var = tk.StringVar(master=self.root, value="a")
-        menu4 = main_v18.ThemedPopupMenu(self.root, core_v18.THEMES["windows"])
-        menu4.add_check("Вариант А", variable=str_var, value="a")
-        menu4.add_check("Вариант Б", variable=str_var, value="b")
-        menu4.popup(200, 200)
-        self.root.update()
-        label4 = self._find_label(menu4._win, "Вариант Б")
-        self.assertIsNotNone(label4)
-        self._click_widget_center(label4)
-        self.root.update()
+        app.start_minimized_var.set(not before)
+        app._on_toggle_start_minimized()
         self.assertEqual(
-            str_var.get(), "b", "Радио-клик не установил значение StringVar")
-        self.assertFalse(menu4.is_open, "Меню не закрылось после радио-клика")
+            app.config.get("start_minimized"), not before,
+            "Состояние «Запускать свёрнутым» не сохранено в конфиг")
+
+        # 5) Отключение автозапуска — свёрнутый запуск сбрасывается,
+        #    пункт снова блокируется (state="disabled").
+        app.start_minimized_var.set(True)
+        app.start_with_windows_var.set(False)
+        app._on_toggle_start_with_windows()
+        self.assertFalse(app.start_with_windows_var.get())
+        self.assertFalse(app.start_minimized_var.get())
+        self.assertEqual(
+            app.windows_menu.entrycget(idx, "state"), "disabled",
+            "«Запускать свёрнутым» не заблокирован при выключенном автозапуске")
+
+        # 6) Радиопункты подменю привязаны к переменным состояния.
+        self.assertEqual(app.grid_menu.type(0), "radiobutton")
+        self.assertEqual(
+            app.grid_menu.entrycget(0, "label"),
+            app.tr("grid.size", rows=core_v18.MIN_GRID, cols=core_v18.MIN_GRID))
+        self.assertEqual(
+            str(app.grid_menu.entrycget(0, "variable")), str(app.grid_var),
+            "Радиопункт «Размер сетки» не привязан к grid_var")
+        self.assertEqual(app.theme_menu.type(0), "radiobutton")
 
     # ==================== 6. адаптивные поля AssignDialog (URL) ====================
 
