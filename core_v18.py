@@ -54,6 +54,7 @@ APP_VERSION = "1.0.0-beta.5"
 APP_RELEASE_DATE = "24.12.2026"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
+SUPPORT_URL = "https://boosty.to/p_p_k"
 APP_LICENSE = "Условия лицензии уточняются"
 CONFIG_FILENAME = "config.json"
 
@@ -3578,6 +3579,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "menu.export": "Экспорт настроек...",
             "menu.import": "Импорт настроек...",
             "menu.about": "О программе",
+            "menu.support": "Поддержать автора",
             "menu.exit": "Выход",
             # ---- Темы оформления ----
             "theme.windows": "Стандартная Windows",
@@ -3707,6 +3709,9 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "dlg.about.author": "Автор: {author}",
             "dlg.about.site": "Сайт: {site}",
             "dlg.about.license": "Лицензия: {license}",
+            "about.author": "Автор: {author}",
+            "about.support": "Поддержать автора — Boosty",
+            "about.license": "Лицензия: Условия лицензии уточняются",
             # ---- Восстановление локализации (сборка 14.001) ----
             "loc.error.title": "Проблема с локализацией",
             "loc.error.msg": (
@@ -3778,7 +3783,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "service_desc.file": "Запуск выбранной программы, скрипта, документа или медиафайла.",
             # ---- 7 подсказок UI_HINTS ----
             "hint.drag": "Перетащите кнопку зажатой ЛКМ на другую ячейку сетки, чтобы поменять их местами.",
-            "hint.context": "ПКМ по кнопке — справка о службе, изменение или сброс её назначения.",
+            "hint.context": "ПКМ по кнопке — изменить или сбросить её назначение",
             "hint.grid": "Размер сетки меняется от 2×2 до 5×5 — назначения кнопок сохраняются.",
             "hint.themes": "Темы «Стандартная Windows», «День» и «Ночь» переключаются в меню «Настройки ▾».",
             "hint.export": "Экспорт настроек сохраняет назначения кнопок в резервный файл.",
@@ -3807,6 +3812,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "menu.export": "Export settings...",
             "menu.import": "Import settings...",
             "menu.about": "About",
+            "menu.support": "Support the author",
             "menu.exit": "Exit",
             # ---- Themes ----
             "theme.windows": "Standard Windows",
@@ -3936,6 +3942,9 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "dlg.about.author": "Author: {author}",
             "dlg.about.site": "Website: {site}",
             "dlg.about.license": "License: {license}",
+            "about.author": "Author: {author}",
+            "about.support": "Support the author — Boosty",
+            "about.license": "License: License terms to be determined",
             # ---- Localization recovery (build 14.001) ----
             "loc.error.title": "Localization problem",
             "loc.error.msg": (
@@ -4007,7 +4016,7 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "service_desc.file": "Launch a selected program, script, document, or media file.",
             # ---- 7 UI_HINTS tips ----
             "hint.drag": "Drag a button with the left mouse button to another grid cell to swap them.",
-            "hint.context": "Right-click a button for service info, or to change or reset its assignment.",
+            "hint.context": "Right-click a tile to change or reset its assignment",
             "hint.grid": "The grid size ranges from 2×2 to 5×5 — button assignments are kept.",
             "hint.themes": "Themes «Standard Windows», «Day» and «Night» are switched in the «Settings ▾» menu.",
             "hint.export": "Export settings saves button assignments to a backup file.",

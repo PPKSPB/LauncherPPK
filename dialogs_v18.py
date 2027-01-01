@@ -35,7 +35,6 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from core_v18 import (
     APP_AUTHOR,
-    APP_LICENSE,
     APP_NAME,
     APP_RELEASE_DATE,
     APP_SITE,
@@ -50,6 +49,7 @@ from core_v18 import (
     MAX_BUTTON_LABEL_LEN,
     SERVICES,
     SERVICES_BY_ID,
+    SUPPORT_URL,
     THEMES,
     derive_file_label,
     derive_url_label,
@@ -1375,8 +1375,8 @@ def show_about_dialog(
     Модальный диалог «О программе».
 
     Кнопка «Закрыть» всегда располагается самой правой; Esc, Enter и крестик
-    закрывают окно. Ссылка на сайт кликабельна и открывается в браузере
-    по умолчанию через webbrowser.open.
+    закрывают окно. Ссылки на сайт и поддержку автора (Boosty) кликабельны
+    и открываются в браузере по умолчанию через webbrowser.open.
 
     Сборка 15.002: все тексты диалога переводятся через активный
     LocalizationManager (при localization=None — эталонная русская
@@ -1431,43 +1431,62 @@ def show_about_dialog(
         anchor="w",
     ).pack(fill="x", pady=(0, 10))
 
+    # Блок автора и ссылок — две компактные строки:
+    # «Автор: … — GitHub» и кликабельная ссылка поддержки Boosty
+    links_frame = tk.Frame(win, bg=theme["bg"])
+    links_frame.pack(fill="x")
+
     tk.Label(
-        win,
+        links_frame,
         text=tr_about(
-            "dlg.about.author",
+            "about.author",
             f"Автор: {APP_AUTHOR}",
-        ).replace("{author}", APP_AUTHOR),
+        ).replace("{author}", APP_AUTHOR) + " — ",
         font=FONT_UI,
         fg=theme["fg"],
         bg=theme["bg"],
-        anchor="w",
-    ).pack(fill="x")
+    ).pack(side="left")
 
-    # Кликабельная ссылка на сайт / репозиторий
-    site_lbl = tk.Label(
+    github_lbl = tk.Label(
+        links_frame,
+        text="GitHub",
+        font=FONT_UI,
+        fg=theme.get("icon_accent", theme["accent"]),
+        bg=theme["bg"],
+        cursor="hand2",
+    )
+    github_lbl.pack(side="left")
+
+    support_lbl = tk.Label(
         win,
-        text=tr_about(
-            "dlg.about.site",
-            f"Сайт: {APP_SITE}",
-        ).replace("{site}", APP_SITE),
+        text=tr_about("about.support", "Поддержать автора — Boosty"),
         font=FONT_UI,
         fg=theme.get("icon_accent", theme["accent"]),
         bg=theme["bg"],
         cursor="hand2",
         anchor="w",
     )
-    site_lbl.pack(fill="x")
-    site_lbl.bind(
+    support_lbl.pack(fill="x")
+
+    # Открытие ссылок в браузере по умолчанию
+    github_lbl.bind(
         "<Button-1>",
         lambda _event: webbrowser.open(APP_SITE) or "break",
     )
+    support_lbl.bind(
+        "<Button-1>",
+        lambda _event: webbrowser.open(SUPPORT_URL) or "break",
+    )
+
+    # Подчёркивание ссылок при наведении курсора
+    hover_font = FONT_UI[:2] + ("underline",)
+    for link in (github_lbl, support_lbl):
+        link.bind("<Enter>", lambda _e, lbl=link: lbl.configure(font=hover_font))
+        link.bind("<Leave>", lambda _e, lbl=link: lbl.configure(font=FONT_UI))
 
     tk.Label(
         win,
-        text=tr_about(
-            "dlg.about.license",
-            f"Лицензия: {APP_LICENSE}",
-        ).replace("{license}", APP_LICENSE),
+        text=tr_about("about.license", "Лицензия: Условия лицензии уточняются"),
         font=FONT_UI,
         fg=theme["fg"],
         bg=theme["bg"],

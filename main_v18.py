@@ -34,6 +34,7 @@ import os
 import random
 import sys
 import tkinter as tk
+import webbrowser
 from tkinter import filedialog
 from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional, Tuple
@@ -55,6 +56,7 @@ from core_v18 import (
     MAX_GRID,
     MAX_LANGUAGES,
     MIN_GRID,
+    SUPPORT_URL,
     THEMES,
     UI_HINTS,
     SystemTrayIcon,
@@ -808,6 +810,13 @@ class LauncherApp:
         self.options_menu.add_command(label=self.tr("menu.import"), command=self._on_import_config)
         self.options_menu.add_separator()
         self.options_menu.add_command(label=self.tr("menu.about"), command=self._on_about)
+        # Разделитель и пункт «Поддержать автора» (Boosty), отделённые
+        # разделителями и от верхних пунктов, и от пункта «Выход»
+        self.options_menu.add_separator()
+        self.options_menu.add_command(
+            label=self.tr("menu.support"),
+            command=self._open_support,
+        )
         self.options_menu.add_separator()
         self.options_menu.add_command(label=self.tr("menu.exit"), command=self._quit_app)
 
@@ -1748,6 +1757,10 @@ class LauncherApp:
         """Открывает модальное окно «О программе»."""
         show_about_dialog(self.root, self.theme_key, localization=self.localization)
 
+    def _open_support(self) -> None:
+        """Открывает страницу поддержки автора (Boosty) в браузере по умолчанию."""
+        webbrowser.open(SUPPORT_URL)
+
     def _on_tile_left_click(self, index: int) -> None:
         slots = self.config["slots"]
         if index >= len(slots):
@@ -2003,14 +2016,6 @@ class LauncherApp:
             return
 
         self.context_menu.delete(0, "end")
-        # Сборка 15.002: для встроенных служб — пункт «Об этой службе»
-        # первым пунктом меню, затем разделитель и обычные пункты.
-        if slot.get("kind", "") == KIND_SERVICE:
-            self.context_menu.add_command(
-                label=self.tr("ctx.about_service"),
-                command=lambda i=index: self._show_service_info(self.config["slots"][i]),
-            )
-            self.context_menu.add_separator()
         self.context_menu.add_command(
             label=self.tr("ctx.change"),
             command=lambda i=index: self._open_assign_dialog(i, initial_slot=self.config["slots"][i]),
@@ -2024,25 +2029,6 @@ class LauncherApp:
             self.context_menu.tk_popup(x_root, y_root)
         finally:
             self.context_menu.grab_release()
-
-    def _show_service_info(self, slot: Dict[str, Any]) -> None:
-        """
-        Сборка 15.002: темизированное модальное окно «Об этой службе».
-
-        Показывает локализованное название и описание встроенной
-        системной службы Windows вместо системного messagebox.
-        """
-        service_id = str(slot.get("service_id", ""))
-        name = get_service_name(service_id, self.localization)
-        description = get_service_description(service_id, self.localization)
-        show_message_dialog(
-            self.root,
-            name,
-            description,
-            THEMES[self.theme_key],
-            kind="info",
-            localization=self.localization,
-        )
 
     def _open_assign_dialog(self, index: int, initial_slot: Optional[Dict[str, Any]]) -> None:
         assigned = get_assigned_service_ids(self.config["slots"], exclude_index=index)
