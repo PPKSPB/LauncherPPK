@@ -1,93 +1,120 @@
-[Русский](README.md) | **English**
+[![❤ Support the author (Boosty)](docs/donate_en.svg)](https://boosty.to/p_p_k)
 
 # LauncherPPK
 
-Lightweight desktop application and Windows system utility launcher for Windows 10/11, built with Python 3.8+ and Tkinter (tk + ttk). 100% standard library — zero third-party pip dependencies.
+[Русский](README.md) · **English**
 
-Current release: **v1.0.0-beta.5 (2026-12-25, v18 branch)**.
+[![Latest release](https://img.shields.io/github/v/release/PPKSPB/LauncherPPK?include_prereleases&label=version&color=2f6fed)](https://github.com/PPKSPB/LauncherPPK/releases)
+[![Downloads](https://img.shields.io/github/downloads/PPKSPB/LauncherPPK/total?label=downloads&color=2ea44f)](https://github.com/PPKSPB/LauncherPPK/releases)
+![Windows 10 & 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d6)
+![Python stdlib](https://img.shields.io/badge/Python-stdlib%20%C2%B7%20zero%20dependencies-3776ab)
+![Languages](https://img.shields.io/badge/language-Russian%20%7C%20English-6f42c1)
+![Last commit](https://img.shields.io/github/last-commit/PPKSPB/LauncherPPK?label=updated)
+[![GitHub stars](https://img.shields.io/github/stars/PPKSPB/LauncherPPK?label=stars&style=social)](https://github.com/PPKSPB/LauncherPPK)
 
-## Key Features
+A compact and fast desktop launcher for Windows 10 and 11. Open 25 built-in Windows system utilities, your favorite programs, folders, files, and websites with a single click — without cluttering your desktop or taskbar. It runs fully offline on your computer: no installation, no ads, and no extra dependencies.
 
-- Grid from **2×2 to 5×5** with Drag-and-Drop rearrangement of buttons between cells.
-- **25 built-in Windows system utilities** with an "About this service" help dialog and a live hint in the assignment list:
-  - Device Manager (`devmgmt.msc`)
-  - Control Panel (`control.exe`)
-  - Network Connections (`ncpa.cpl`)
-  - Command Prompt (`cmd.exe`)
-  - Registry Editor (`regedit.exe`)
-  - Windows Search (`explorer.exe search-ms:`)
-  - Startup Folder (`explorer.exe shell:startup`)
-  - System Information (`msinfo32.exe`)
-  - Task Manager (`taskmgr.exe`)
-  - Services (`services.msc`)
-  - Disk Management (`diskmgmt.msc`)
-  - Event Viewer (`eventvwr.msc`)
-  - About Windows (`winver.exe`)
-  - Programs and Features (`appwiz.cpl`)
-  - System Configuration (`msconfig.exe`)
-  - Task Scheduler (`taskschd.msc`)
-  - Resource Monitor (`resmon.exe`)
-  - Disk Cleanup (`cleanmgr.exe`)
-  - Power Options (`powercfg.cpl`)
-  - Sound (`mmsys.cpl`)
-  - System Restore (`rstrui.exe`)
-  - Windows Defender Firewall (`wf.msc`)
-  - User Accounts (`netplwiz.exe`)
-  - System Properties (`sysdm.cpl`)
-  - Display Settings (`ms-settings:display`)
-- Launching programs, files and URLs with **UAC** (elevation) support.
-- **3 themes** based on Forest-ttk-theme: "Default Windows" (`forest-light`), "Day" (custom `forest-day` theme), "Night" (`forest-dark`); modern controls `ttk.Button`, `Accent.TButton`, `ttk.Entry`, `ttk.Checkbutton`; separate accent colors for the UI and for icons/links (`icon_accent`).
-- Multilingual UI: RU/EN plus up to **16 custom languages** via `localization.json`.
-- Minimize to system **tray** and start with Windows (autostart).
+![LauncherPPK main window](docs/screenshots/main_en.png)
 
-## Installation & Run
+**⬇ [Download LauncherPPK.exe (latest version)](https://github.com/PPKSPB/LauncherPPK/releases/latest)** · [releases page with changelog](https://github.com/PPKSPB/LauncherPPK/releases)
 
-### Option 1 — portable EXE (no Python required)
+## Features
 
-Download **LauncherPPK.exe** from the [Releases](../../releases) page and run it. No Python installation needed. On first launch, `config.json` and `localization.json` are created automatically next to the EXE.
+- **Customizable tile grid** from `2×2` (4 buttons) to `5×5` (25 buttons) — the window size adjusts automatically.
+- **25 built-in Windows utilities** — Device Manager, Control Panel, Registry, Task Scheduler, Event Viewer, Resource Monitor, Services, Network Connections, Display Settings, and more. No need to search for anything — everything is already inside.
+- **Any programs, files, folders, and links** — pick an `.exe` or a file through Explorer, or paste a website URL.
+- **Run as administrator** — programs and files can be launched with administrator privileges (a UAC shield appears on the tile), and command-line arguments can be passed to them.
+- **Drag-and-Drop** — rearrange tiles right with the mouse: hold the left button and drag a tile to another cell.
+- **Hover tooltips** — the status bar at the bottom instantly shows a description of a Windows utility or the full path to a program/link.
+- **Three color themes** — standard light, a soft warm day (yellow) theme, and a dark night theme.
+- **System tray icon and autostart** — minimize to the clock (when you click the close button or minimize the window), start with Windows, and single-instance protection.
+- **Russian and English interface** — the language is detected automatically from your Windows settings; you can also switch it manually or add your own translation via `localization.json`.
+- **Settings backup** — export and import your entire configuration in a single file.
 
-### Option 2 — run from source
+## Screenshots
+
+![Assigning a button: pick a Windows utility, program, or link](docs/screenshots/assign_en.png)
+
+![Dark theme and a 3×3 grid](docs/screenshots/dark_en.png)
+
+![Settings menu and system tray mode](docs/screenshots/menu_en.png)
+
+## Installation & Launch
+
+LauncherPPK is a portable program — there is nothing to "install":
+
+1. **Download** `LauncherPPK.exe` [from the latest release page](https://github.com/PPKSPB/LauncherPPK/releases/latest).
+2. **Put the file in any folder you like** (for example, `C:\Programs` or on the Desktop) and launch it with a double click.
+3. All set! On first launch, the `config.json` settings file is created automatically next to the program — all your buttons and settings are stored **next to the EXE**, so you can move the program together with its folder or carry it on a USB stick.
+
+> **If Windows SmartScreen asks for confirmation:** the file was downloaded from the internet, so Windows protection may show the blue "Windows protected your PC" window. Click **"More info" → "Run anyway"** — this is normal for any fresh EXE downloaded from the web. The source code and change history are fully open in the repository.
+
+## How to Use
+
+- **Left mouse button (LMB)** — launch the assigned program, utility, file, or website.
+- **Right mouse button (RMB)** — assign a target to a tile (Windows utility, program, file, or link) or reset it.
+- **Hold LMB and drag** — swap tiles (drag-and-drop).
+- **"Settings" menu** at the top of the window — grid size, color theme, language, tray mode, and autostart with Windows.
+
+## 25 Built-in Windows Utilities
+
+<details>
+<summary>Show full list of built-in utilities</summary>
+
+| Utility | Launch command |
+|---|---|
+| Device Manager | `devmgmt.msc` |
+| Control Panel | `control.exe` |
+| Network Connections | `ncpa.cpl` |
+| Command Prompt | `cmd.exe` |
+| Registry Editor | `regedit.exe` |
+| Windows Search | `explorer.exe search-ms:` |
+| Startup folder | `explorer.exe shell:startup` |
+| System Information | `msinfo32.exe` |
+| Task Manager | `taskmgr.exe` |
+| Services | `services.msc` |
+| Disk Management | `diskmgmt.msc` |
+| Event Viewer | `eventvwr.msc` |
+| About Windows | `winver.exe` |
+| Programs and Features | `appwiz.cpl` |
+| System Configuration | `msconfig.exe` |
+| Task Scheduler | `taskschd.msc` |
+| Resource Monitor | `resmon.exe` |
+| Disk Cleanup | `cleanmgr.exe` |
+| Power Options | `powercfg.cpl` |
+| Sound | `mmsys.cpl` |
+| System Restore | `rstrui.exe` |
+| Windows Defender Firewall | `wf.msc` |
+| User Accounts | `netplwiz.exe` |
+| System Properties | `sysdm.cpl` |
+| Display Settings | `ms-settings:display` |
+
+Every utility has an "About this utility" help window (RMB on the tile → "About this utility") describing its capabilities.
+
+</details>
+
+## For Developers & Project Structure
+
+Running from source (requires Python 3.8+, standard library and `tkinter` only — no third-party pip packages are used):
 
 ```
 python main_v18.py
 ```
 
-Requirements: Windows 10/11, Python 3.8+, standard library and tkinter only (no third-party pip packages).
-
-## Project Structure
-
 - `main_v18.py` — entry point, main application window (current v18 module branch)
-- `core_v18.py` — business logic (no Tkinter)
+- `core_v18.py` — business logic (the module does not use Tkinter)
 - `dialogs_v18.py` — dialog windows
-- `assets/launcher.ico` — application icon (window and system tray)
-- `assets/themes/` — Forest-ttk-theme theme files (`forest-light.tcl`, `forest-day.tcl`, `forest-dark.tcl`) and the license text `LICENSE_Forest.txt`
-- `LauncherPPK.spec` — PyInstaller build specification (single-file portable EXE)
+- `assets/launcher.ico` — external application icon (window and system tray)
+- `assets/themes/` — Forest-ttk-theme files (`forest-light.tcl`, `forest-day.tcl`, `forest-dark.tcl`); the full license text of the third-party theme is preserved in `assets/themes/LICENSE_Forest.txt` (Forest-ttk-theme, author [rdbende](https://github.com/rdbende), MIT license)
+- `docs/CHANGELOG.md` — full build-by-build change history
 - `config.json` — personal user settings file (not stored in the repository)
 
-## What's New in v1.0.0-beta.5 (2026-12-25, v18 branch)
+Learn more about how the project is built: [PROJECT.md](PROJECT.md) · [SPEC.md](SPEC.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
-- **New interface based on Forest-ttk-theme**: three themes — "Default Windows" (`forest-light`), "Day" (custom `forest-day` theme, derived from forest-light and adapted for the project) and "Night" (`forest-dark`).
-- **Modern ttk controls**: `ttk.Button` and accent `Accent.TButton` buttons, `ttk.Entry` input fields, `ttk.Checkbutton` checkboxes — a consistent look across all themes.
-- **Separated accent colors**: a dedicated `icon_accent` color for icons and links, independent of the UI accent color — icons are no longer "repainted" to match the button accent.
-- **Adaptive assignment dialog**: when the "URL" type is selected, the launch arguments and "Run as administrator" fields are hidden automatically (not applicable to URLs) and reappear when a file/program type is selected.
-- Transition to modules `main_v18.py` / `core_v18.py` / `dialogs_v18.py`; the standalone EXE build now bundles the theme folder `assets/themes` (datas in `LauncherPPK.spec`).
+## Support the Project
 
-## What's New in v1.0.0-beta.4 (2026-12-24)
+LauncherPPK is a free, open-source project. If the launcher has been useful to you, you can support its author: donations go toward developing the project, testing on new Windows versions, and paying for the repository's hosting. Thank you in advance! ❤
 
-- **PE-header-based launch split** (`_is_console_exe()` in `core_v17.py`): console applications (e.g. Far Manager) are launched with `CREATE_NEW_CONSOLE` — each gets its own console window; windowed GUI applications (Lesta Game Center / Chromium/CEF and others) are launched natively via `ShellExecuteW` without a stray console, exactly like launching from Windows Explorer.
-- **Clean PyInstaller environment** (`_build_clean_env()`): child processes no longer inherit `_MEIPASS2`, `TCL_LIBRARY`, `TK_LIBRARY` or the `sys._MEIPASS` unpacking directories from `PATH` — GUI applications run without the launcher's polluted environment.
-- **Persistent application icon cache** (`_persist_app_icon_path()`): in the compiled (frozen) mode the icon is copied from the PyInstaller temp folder to `%LOCALAPPDATA%\LauncherPPK\launcher.ico` and used from there — the system tray and windows no longer hold file handles inside the `_MEI*` temp folder on exit.
+**[https://boosty.to/p_p_k](https://boosty.to/p_p_k)**
 
-## What's New in v17 (v1.0.0-beta.3)
-
-- Built-in Windows system services are launched through the trusted system Explorer — `explorer.exe` with the full path to the target file: this eliminates false positives from antivirus behavior screens when launching system utilities directly from the app.
-- Automatic focus switch to an already-open service window instead of creating duplicates: window lookup by process and title (`_focus_existing_service_window()`), bringing windows to the front with restoring minimized ones, including elevated Taskmgr.exe and MMC windows, via `WM_SYSCOMMAND` / `SC_RESTORE`.
-- UPX packing disabled in `LauncherPPK.spec` (`upx=False`) — fixes antivirus blocking of temporary DLLs; background cleanup of stale `_MEI*` temp folders from previous runs (`_cleanup_stale_mei_dirs()` in `main_v17.py`).
-- Console applications (e.g. Far Manager) are launched with `CREATE_NEW_CONSOLE` — each gets its own console window; `.lnk` shortcuts are launched directly via `ShellExecuteW` — Windows preserves the window size, font and working directory ("Start in") set in the shortcut.
-- Native Windows icons for `.exe`, `.lnk`, `.ico` files and folders are extracted via WinAPI (`ctypes` + `struct` + `zlib`, COM initialized without third-party libraries).
-- Buttons flagged "Run as administrator" get a compact graphical 4-color UAC shield icon instead of text suffixes "[Admin]" / "[Адм.]".
-- Standalone `LauncherPPK.exe` built via `LauncherPPK.spec` (PyInstaller, one file).
-
-## Third-Party Components & Licenses
-
-- **Forest-ttk-theme** (author: [rdbende](https://github.com/rdbende), **MIT** license) — theme files `forest-light.tcl` and `forest-dark.tcl`, plus the custom `forest-day.tcl` theme derived from forest-light. Used as data (`.tcl` files); no third-party pip packages are installed. The full license text is preserved in `assets/themes/LICENSE_Forest.txt`.
+[![❤ Support the author (Boosty)](docs/donate_en.svg)](https://boosty.to/p_p_k)
