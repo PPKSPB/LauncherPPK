@@ -50,8 +50,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.5"
-APP_RELEASE_DATE = "24.12.2026"
+APP_VERSION = "1.0.0-beta.6"
+APP_RELEASE_DATE = "01.01.2027"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 SUPPORT_URL = "https://boosty.to/p_p_k"
