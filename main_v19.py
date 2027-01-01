@@ -70,11 +70,13 @@ from core_v19 import (
     create_activate_event,
     detect_system_language,
     extract_native_icon,
+    format_hotkey,
     get_assigned_service_ids,
     get_service_description,
     get_service_name,
     get_slot_icon_key,
     get_ui_hint_texts,
+    GlobalHotkeyListener,
     import_config_from_file,
     launch_slot,
     load_config,
@@ -92,7 +94,7 @@ from core_v19 import (
     signal_existing_instance,
     validate_window_position,
 )
-from dialogs_v19 import AssignDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
+from dialogs_v19 import AssignDialog, HotkeyDialog, apply_window_icon, ask_confirm_dialog, show_about_dialog, show_message_dialog, show_warning_dialog
 
 FONT_TOP = ("Segoe UI", 9)
 FONT_BTN = ("Segoe UI", 9)
@@ -495,6 +497,17 @@ class LauncherApp:
         self._activate_event = activate_event
         self._activate_poll_id: Optional[str] = None
 
+        # v19: слушатель глобальной горячей клавиши вызова/сворачивания
+        # лаунчера (RegisterHotKey через ctypes, core_v19). Создаётся ниже —
+        # после загрузки конфигурации, здесь только инициализация состояния.
+        self._hotkey_listener: Optional[GlobalHotkeyListener] = None
+        self._hotkey_check_after_id: Optional[str] = None
+        # v19: отмена отложенной проверки хоткея при уничтоении root —
+        # иначе после root.destroy() (который удаляет Tcl-команды callback'а)
+        # ожидающий таймер after() срабатывает и даёт в.stderr сообщение
+        # «invalid command name» (проявляется в автотестах).
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+
         self.config: Dict[str, Any] = load_config()
         # Сборка 12.006: диагностическое предупреждение load_config() (если
         # config.json был повреждён или содержал некорректные параметры).
@@ -600,6 +613,9 @@ class LauncherApp:
         # Сборка 13.005: опрос именованного события активации от второй копии
         self._start_activate_event_polling()
 
+        # v19: запуск слушателя глобальной горячей клавиши из конфигурации
+        self._start_hotkey_listener()
+
     @property
     def theme_key(self) -> str:
         key = self.config.get("theme", "windows")
@@ -640,7 +656,10 @@ class LauncherApp:
         )
         self.options_btn.pack(side="left")
 
-        self.options_menu = tk.Menu(self.options_btn, tearoff=0, font=FONT_TOP)
+        self.options_menu = tk.Menu(
+            self.options_btn, tearoff=0, font=FONT_TOP,
+            postcommand=self._update_hotkey_menu_label,
+        )
         self.options_btn.configure(menu=self.options_menu)
 
         # Переменные состояния пунктов меню (создаются один раз и
@@ -751,8 +770,13 @@ class LauncherApp:
                 command=lambda k=t_key: self._on_change_theme(k),
             )
 
-        # Подменю «Windows»: трей, позиция окна и автозапуск
-        self.windows_menu = tk.Menu(self.options_menu, tearoff=0, font=FONT_TOP)
+        # Подменю «Windows»: трей, позиция окна и автозапуск.
+        # postcommand обновляет подпись пункта «Горячая клавиша...»
+        # перед каждым открытием подменю.
+        self.windows_menu = tk.Menu(
+            self.options_menu, tearoff=0, font=FONT_TOP,
+            postcommand=self._update_hotkey_menu_label,
+        )
         self.windows_menu.add_checkbutton(
             label=self.tr("windows.minimize_to_tray"),
             variable=self.minimize_to_tray_var,
@@ -780,6 +804,17 @@ class LauncherApp:
         self.windows_menu.entryconfigure(
             self._minimized_item_index,
             state="normal" if self.start_with_windows_var.get() else "disabled",
+        )
+        # v19: пункт глобальной горячей клавиши — последним пунктом
+        # подменю «Windows» после разделителя. Текст обновляется
+        # динамически через postcommand подменю (_update_hotkey_menu_label).
+        # Индекс пункта запоминается при перестроении меню
+        # (tk.Menu не умеет читать -label через entrycget).
+        self.windows_menu.add_separator()
+        self._hotkey_menu_index = self.windows_menu.index("end")
+        self.windows_menu.add_command(
+            label=self.tr("menu.hotkey"),
+            command=self._on_hotkey_menu,
         )
 
         # Подменю «Язык» (сборка 14.002): радиокнопки всех валидных языков
@@ -811,7 +846,9 @@ class LauncherApp:
         self.options_menu.add_separator()
         self.options_menu.add_command(label=self.tr("menu.about"), command=self._on_about)
         # Разделитель и пункт «Поддержать автора» (Boosty), отделённые
-        # разделителями и от верхних пунктов, и от пункта «Выход»
+        # разделителями и от верхних пунктов, и от пункта «Выход».
+        # v19: пункт глобальной горячей клавиши перенесён в подменю
+        # «Windows» (см. выше), в корне меню его больше нет.
         self.options_menu.add_separator()
         self.options_menu.add_command(
             label=self.tr("menu.support"),
@@ -819,6 +856,30 @@ class LauncherApp:
         )
         self.options_menu.add_separator()
         self.options_menu.add_command(label=self.tr("menu.exit"), command=self._quit_app)
+
+        # v19: актуализация метки пункта «Горячая клавиша...» сразу после
+        # перестроения меню (при создании окна и смене языка)
+        self._update_hotkey_menu_label()
+
+    def _update_hotkey_menu_label(self) -> None:
+        """
+        v19: обновляет текст пункта «Горячая клавиша...» в подменю «Windows».
+
+        Вызывается как postcommand подменю windows_menu перед каждым его
+        открытием, а также после перестроения меню (_build_options_menu()).
+        Формат: «Горячая клавиша... (Ctrl+Alt+Z)» либо
+        «Горячая клавиша... (Отключена)», если режим выключен.
+        Индекс пункта сохраняется в _build_options_menu() (tk.Menu не умеет
+        читать -label через entrycget).
+        """
+        idx = getattr(self, "_hotkey_menu_index", None)
+        if idx is None:
+            return
+        try:
+            label = f"{self.tr('menu.hotkey')} ({self._hotkey_label()})"
+            self.windows_menu.entryconfigure(idx, label=label)
+        except tk.TclError:
+            pass
 
     def _on_change_language(self, lang_code: str) -> None:
         """
@@ -1269,6 +1330,9 @@ class LauncherApp:
         # Сборка 13.005: остановка опроса события активации и освобождение
         # ресурсов Single Instance (событие + мьютекс)
         self._teardown_single_instance()
+        # v19: остановка слушателя глобальной горячей клавиши — строго до
+        # закрытия root (снятие регистрации RegisterHotKey)
+        self._stop_hotkey_listener()
         self.tray.destroy()
         self.root.destroy()
 
@@ -1327,6 +1391,196 @@ class LauncherApp:
         self._activate_event = None
         release_single_instance(self._instance_mutex)
         self._instance_mutex = None
+
+    # ==================== Глобальная горячая клавиша (v19) ====================
+
+    def _hotkey_combo(self) -> Tuple[int, int]:
+        """Возвращает (модификаторы, vk) глобальной клавиши из конфигурации."""
+        # Значения по умолчанию — как в core_v19.default_config()
+        # (для старого config.json без ключей hotkey_*):
+        # MOD_ALT (1) | MOD_CONTROL (2) = 3, VK Z = 0x5A = 90.
+        try:
+            modifiers = int(self.config.get("hotkey_modifiers", 3) or 3)
+        except (TypeError, ValueError):
+            modifiers = 3
+        try:
+            vk = int(self.config.get("hotkey_vk", 90) or 90)
+        except (TypeError, ValueError):
+            vk = 90
+        return modifiers, vk
+
+    def _hotkey_label(self) -> str:
+        """
+        Текстовая метка текущей комбинации для меню и статус-бара.
+
+        При отключённой хоткее — локализованная «Отключена» (hotkey.none);
+        иначе — строка сочетания вида «Ctrl+Alt+Z» (core_v19.format_hotkey).
+        """
+        # Значение по умолчанию — True (как в core_v19.default_config()).
+        if not bool(self.config.get("hotkey_enabled", True)):
+            return self.tr("hotkey.none")
+        modifiers, vk = self._hotkey_combo()
+        label = format_hotkey(modifiers, vk)
+        return label if label else self.tr("hotkey.none")
+
+    def _start_hotkey_listener(self) -> None:
+        """
+        Запускает слушатель глобальной горячей клавиши из конфигурации.
+
+        Создаёт новый GlobalHotkeyListener при hotkey_enabled=True и валидной
+        комбинации (hotkey_modifiers / hotkey_vk). Ошибку регистрации
+        (last_error — комбинация занята) проверяет отложенно через
+        _check_hotkey_startup_error() после отрисовки интерфейса.
+        """
+        self._stop_hotkey_listener()
+        if not bool(self.config.get("hotkey_enabled", True)):
+            return
+        modifiers, vk = self._hotkey_combo()
+        if modifiers <= 0 or vk <= 0:
+            return
+        self._hotkey_listener = GlobalHotkeyListener(
+            self.root,
+            self._on_global_hotkey,
+            modifiers,
+            vk,
+        )
+        self._hotkey_listener.start()
+        # Регистрация в потоке асинхронная — статус проверяем отложенно.
+        # Id after сохраняем для отмены при остановке слушателя
+        # (иначе callback может сработать после root.destroy()).
+        self._hotkey_check_after_id = self.root.after(
+            150, self._check_hotkey_startup_error
+        )
+
+    def _stop_hotkey_listener(self) -> None:
+        """Останавливает и сбрасывает слушатель (при выходе из приложения)."""
+        if getattr(self, "_hotkey_check_after_id", None) is not None:
+            try:
+                self.root.after_cancel(self._hotkey_check_after_id)
+            except Exception:
+                pass
+            self._hotkey_check_after_id = None
+        if self._hotkey_listener is not None:
+            self._hotkey_listener.stop()
+            self._hotkey_listener = None
+
+    def _suspend_hotkey(self) -> None:
+        """Приостанавливает глобальную клавишу (колбэк HotkeyDialog до проверки)."""
+        if self._hotkey_listener is not None:
+            self._hotkey_listener.stop()
+
+    def _resume_hotkey(self) -> None:
+        """
+        Возобновляет глобальную клавишу (колбэк HotkeyDialog после проверки).
+
+        Перезапускает слушатель из текущего состояния конфигурации: если
+        хоткей был приостановлен и включён — регистрация возвращается.
+        """
+        if bool(self.config.get("hotkey_enabled", True)):
+            self._start_hotkey_listener()
+
+    def _on_root_destroy(self, _event: tk.Event) -> None:
+        """Отменяет отложенную проверку хоткея при уничтожении root."""
+        if getattr(self, "_hotkey_check_after_id", None) is not None:
+            try:
+                self.root.after_cancel(self._hotkey_check_after_id)
+            except Exception:
+                pass
+            self._hotkey_check_after_id = None
+
+    def _check_hotkey_startup_error(self) -> None:
+        """
+        Показывает предупреждение в нижнем статус-баре, если слушатель не
+        смог зарегистрировать комбинацию (занята другой программой).
+
+        Вызывается отложенно через root.after(): если окно уже закрыто
+        (например, в автотестах), обращение к виджетам пропускается, а
+        ошибки удалённых Tcl-команд подавляются — иначе в stderr появлялось
+        сообщение «invalid command name».
+        """
+        if not self.root.winfo_exists():
+            return
+        try:
+            listener = self._hotkey_listener
+            if listener is None or not listener.last_error:
+                return
+            label = self._hotkey_label()
+            self._set_hover_hint(self.tr("hotkey.startup_busy", hotkey=label))
+        except tk.TclError:
+            pass
+
+    def _set_hover_hint(self, text: str) -> None:
+        """Устанавливает текст в нижний статус-бар подсказок (Hover Hint Bar)."""
+        w = self.bottom_bar.winfo_width()
+        if w <= 1:
+            w = self.root.winfo_width()
+        wrap = max(140, w - 20)
+        self.bottom_hint_label.configure(text=text, wraplength=wrap)
+
+    def _on_global_hotkey(self) -> None:
+        """
+        Обработчик срабатывания глобальной горячей клавиши (главный поток Tk).
+
+        Окно скрыто/свёрнуто/не в фокусе — восстановить и вывести на передний
+        план существующим механизмом (_tray_restore + кратковременный TOPMOST,
+        как у Single Instance). Окно уже активно — свернуть в трей (если
+        включён режим трея) либо минимизировать.
+        """
+        try:
+            focused = self.root.focus_displayof() is not None
+            state = self.root.state()
+            visible = self.root.winfo_viewable()
+        except tk.TclError:
+            return
+
+        if state in ("iconic", "withdrawn") or not visible or not focused:
+            self._bring_to_front()
+            return
+
+        # Окно открыто и в фокусе — сворачиваем
+        if bool(self.config.get("minimize_to_tray", False)):
+            self._save_window_pos()
+            self.root.withdraw()
+            self.tray.show()
+        else:
+            self.root.iconify()
+
+    def _on_hotkey_menu(self) -> None:
+        """
+        Пункт меню «Горячая клавиша...»: открывает HotkeyDialog с текущими
+        параметрами и колбэками приостановки/возобновления слушателя.
+
+        При «Сохранить» (dlg.result is not None) обновляет конфиг, сохраняет
+        его, перезапускает слушатель с новой комбинацией и показывает статус
+        в нижнем баре подсказок.
+        """
+        modifiers, vk = self._hotkey_combo()
+        dlg = HotkeyDialog(
+            self.root,
+            self.theme_key,
+            self.localization,
+            bool(self.config.get("hotkey_enabled", True)),
+            modifiers,
+            vk,
+            on_suspend_hotkey=self._suspend_hotkey,
+            on_resume_hotkey=self._resume_hotkey,
+        )
+        result = dlg.result
+        if result is None:
+            return
+        self.config["hotkey_enabled"] = bool(result.get("enabled", False))
+        self.config["hotkey_modifiers"] = int(result.get("modifiers", 0))
+        self.config["hotkey_vk"] = int(result.get("vk", 0))
+        self.config["hotkey_label"] = str(result.get("label", ""))
+        save_config(self.config)
+        if self.config["hotkey_enabled"]:
+            self._start_hotkey_listener()
+            self._set_hover_hint(
+                self.tr("hotkey.saved", hotkey=self.config["hotkey_label"])
+            )
+        else:
+            self._stop_hotkey_listener()
+            self._set_hover_hint(self.tr("hotkey.status_disabled"))
 
     # ==================== Бегущая строка подсказок (сборка 13.004) ====================
 

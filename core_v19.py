@@ -768,6 +768,13 @@ def default_config() -> Dict[str, Any]:
         "start_minimized": False,
         # Сборка 14.004: язык по умолчанию определяется по языку ОС
         "language": detect_system_language(),
+        # v19: глобальная горячая клавиша вызова лаунчера (Ctrl+Alt+Z)
+        "hotkey_enabled": True,
+        # Битовая маска WinAPI: MOD_ALT (1) | MOD_CONTROL (2) = 3
+        "hotkey_modifiers": 3,
+        # Виртуальный код клавиши Z (0x5A = 90)
+        "hotkey_vk": 90,
+        "hotkey_label": "Ctrl+Alt+Z",
     }
 
 
@@ -935,6 +942,34 @@ def _normalize_config_data(data: Dict[str, Any]) -> Dict[str, Any]:
         language = detect_system_language()
     language = language.strip()
 
+    # v19: глобальная горячая клавиша вызова лаунчера. В старом config.json
+    # этих ключей может не быть — при невалидных значениях применяются
+    # настройки по умолчанию из default_config().
+    hotkey_enabled = bool(data.get("hotkey_enabled", True))
+    raw_modifiers = data.get("hotkey_modifiers", 3)
+    if (
+        isinstance(raw_modifiers, bool)
+        or not isinstance(raw_modifiers, int)
+        or not (0 <= raw_modifiers <= 0xFFFF)
+    ):
+        hotkey_modifiers = 3
+    else:
+        hotkey_modifiers = raw_modifiers
+    raw_vk = data.get("hotkey_vk", 90)
+    if (
+        isinstance(raw_vk, bool)
+        or not isinstance(raw_vk, int)
+        or not (0x01 <= raw_vk <= 0xFE)
+    ):
+        hotkey_vk = 90
+    else:
+        hotkey_vk = raw_vk
+    hotkey_label = data.get("hotkey_label", "Ctrl+Alt+Z")
+    if not isinstance(hotkey_label, str) or not hotkey_label.strip():
+        hotkey_label = "Ctrl+Alt+Z"
+    else:
+        hotkey_label = hotkey_label.strip()
+
     raw_slots = data.get("slots", [])
     if not isinstance(raw_slots, list):
         raw_slots = []
@@ -969,6 +1004,10 @@ def _normalize_config_data(data: Dict[str, Any]) -> Dict[str, Any]:
         "start_with_windows": start_with_windows,
         "start_minimized": start_minimized,
         "language": language,
+        "hotkey_enabled": hotkey_enabled,
+        "hotkey_modifiers": hotkey_modifiers,
+        "hotkey_vk": hotkey_vk,
+        "hotkey_label": hotkey_label,
     }
 
 
@@ -999,6 +1038,23 @@ def save_config(cfg: Dict[str, Any], path: Optional[str] = None) -> None:
         "language": cfg.get("language", DEFAULT_LANGUAGE)
         if isinstance(cfg.get("language"), str) and cfg.get("language").strip()
         else DEFAULT_LANGUAGE,
+        # v19: глобальная горячая клавиша (значения по умолчанию —
+        # как в default_config(): True, 3, 90, "Ctrl+Alt+Z")
+        "hotkey_enabled": bool(cfg.get("hotkey_enabled", True)),
+        "hotkey_modifiers": cfg.get("hotkey_modifiers", 3)
+        if isinstance(cfg.get("hotkey_modifiers"), int)
+        and not isinstance(cfg.get("hotkey_modifiers"), bool)
+        and 0 <= cfg.get("hotkey_modifiers") <= 0xFFFF
+        else 3,
+        "hotkey_vk": cfg.get("hotkey_vk", 90)
+        if isinstance(cfg.get("hotkey_vk"), int)
+        and not isinstance(cfg.get("hotkey_vk"), bool)
+        and 0x01 <= cfg.get("hotkey_vk") <= 0xFE
+        else 90,
+        "hotkey_label": cfg.get("hotkey_label", "Ctrl+Alt+Z")
+        if isinstance(cfg.get("hotkey_label"), str)
+        and cfg.get("hotkey_label").strip()
+        else "Ctrl+Alt+Z",
     }
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -3056,6 +3112,297 @@ def _load_tray_icon() -> Optional[int]:
         return None
 
 
+# ============================================================================
+# v19: Глобальная горячая клавиша (Global Hotkey) на чистом ctypes/WinAPI
+# ============================================================================
+
+# Сообщение WinAPI о нажатии зарегистрированной горячей клавиши
+WM_HOTKEY = 0x0312
+
+# Модификаторы RegisterHotKey (битовая маска)
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+
+# Идентификаторы регистрации: тестовый (для проверки занятости) и рабочий
+HOTKEY_TEST_ID = 0xBFFE
+HOTKEY_LISTENER_ID = 0xBFFF
+
+# Виртуальные коды клавиш, запрещённые для роли «основной» клавиши хоткея
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_ESCAPE = 0x1B
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+
+# Отображаемые названия клавиш по виртуальному коду (VK) — не зависят
+# от текущей раскладки клавиатуры.
+_VK_NAMES: Dict[int, str] = {}
+for _i in range(26):  # A-Z (0x41-0x5A)
+    _VK_NAMES[0x41 + _i] = chr(ord("A") + _i)
+for _i in range(10):  # цифры 0-9 (0x30-0x39)
+    _VK_NAMES[0x30 + _i] = str(_i)
+for _i in range(1, 13):  # F1-F12 (0x70-0x7B)
+    _VK_NAMES[0x6F + _i] = f"F{_i}"
+for _i in range(10):  # Numpad 0-9 (0x60-0x69)
+    _VK_NAMES[0x60 + _i] = f"Numpad {_i}"
+_VK_NAMES.update({
+    0x20: "Space",
+    0x09: "Tab",
+    0x08: "Backspace",
+    0x13: "Pause",
+    0x91: "ScrollLock",
+    0x2C: "PrintScreen",
+    0x2D: "Insert",
+    0x2E: "Delete",
+    0x24: "Home",
+    0x23: "End",
+    0x21: "PageUp",
+    0x22: "PageDown",
+    0x25: "Left",
+    0x26: "Up",
+    0x27: "Right",
+    0x28: "Down",
+    0xC0: "`",
+    0xBD: "-",
+    0xBB: "=",
+    0xDB: "[",
+    0xDD: "]",
+    0xDC: "\\",
+    0xBA: ";",
+    0xDE: "'",
+    0xBC: ",",
+    0xBE: ".",
+    0xBF: "/",
+})
+
+
+def vk_to_key_name(vk: int) -> str:
+    """
+    Возвращает отображаемое название клавиши по её виртуальному коду (VK).
+
+    Имена фиксируются латиницей и не зависят от текущей раскладки
+    клавиатуры (A-Z, 0-9, F1-F12, Numpad 0-9, стрелки, спецклавиши и знаки
+    препинания). Для неизвестного кода возвращает строку вида «VK 0xXX».
+    """
+    try:
+        code = int(vk)
+    except (TypeError, ValueError):
+        return "?"
+    return _VK_NAMES.get(code, f"VK 0x{code:02X}")
+
+
+def format_hotkey(modifiers: int, vk: int) -> str:
+    """
+    Собирает строку горячего клавишного сочетания вида «Ctrl+Alt+Shift+Win+Z».
+
+    Модификаторы перечисляются в фиксированном порядке (Ctrl, Alt, Shift,
+    Win); при vk <= 0 возвращается только строка модификаторов (пустая,
+    если модификаторов нет).
+    """
+    parts: List[str] = []
+    try:
+        mods = int(modifiers)
+    except (TypeError, ValueError):
+        mods = 0
+    if mods & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mods & MOD_ALT:
+        parts.append("Alt")
+    if mods & MOD_SHIFT:
+        parts.append("Shift")
+    if mods & MOD_WIN:
+        parts.append("Win")
+    try:
+        code = int(vk)
+    except (TypeError, ValueError):
+        code = 0
+    if code > 0:
+        parts.append(vk_to_key_name(code))
+    return "+".join(parts)
+
+
+def is_valid_hotkey(modifiers: int, vk: int) -> bool:
+    """
+    Проверяет допустимость комбинации горячей клавиши.
+
+    Правила:
+    * запрещаются сами клавиши-модификаторы (VK_SHIFT / VK_CONTROL /
+      VK_MENU, диапазоны 0x10..0x12, 0xA0..0xA5, 0x5B..0x5C) и VK_ESCAPE;
+    * функциональные клавиши (F1-F12 0x70..0x7B, Pause 0x13, ScrollLock
+      0x91, PrintScreen 0x2C) разрешены как без модификаторов, так и с
+      любыми модификаторами (включая одиночный Shift);
+    * для остальных клавиш требуется хотя бы один из модификаторов
+      MOD_CONTROL, MOD_ALT или MOD_WIN — одиночное «Shift + буква/цифра»
+      ломало бы обычный ввод текста.
+    """
+    try:
+        mods = int(modifiers)
+        code = int(vk)
+    except (TypeError, ValueError):
+        return False
+    if code <= 0:
+        return False
+    # Esc и клавиши-модификаторы не могут быть основной клавишей хоткея
+    if code == VK_ESCAPE:
+        return False
+    if 0x10 <= code <= 0x12:  # Shift / Ctrl / Alt
+        return False
+    if 0xA0 <= code <= 0xA5:  # левые/правые Shift / Ctrl / Alt
+        return False
+    if 0x5B <= code <= 0x5C:  # левая/правая клавиша Win
+        return False
+    # Функциональные и сервисные клавиши — всегда допустимы
+    if (
+        0x70 <= code <= 0x7B  # F1-F12
+        or code in (0x13, 0x91, 0x2C)  # Pause / ScrollLock / PrintScreen
+    ):
+        return True
+    # Остальные клавиши требуют хотя бы один из Ctrl / Alt / Win
+    return bool(mods & (MOD_CONTROL | MOD_ALT | MOD_WIN))
+
+
+def test_hotkey_available(modifiers: int, vk: int) -> bool:
+    """
+    Проверяет, свободна ли комбинация горячей клавиши в системе.
+
+    Регистрирует временный хоткей с MOD_NOREPEAT для hwnd=None и тестовым
+    идентификатором HOTKEY_TEST_ID (0xBFFE), затем сразу снимает
+    регистрацию. Возвращает True, если комбинация свободна, и False, если
+    она занята системой или другой программой.
+    """
+    try:
+        mods = int(modifiers) | MOD_NOREPEAT
+        code = int(vk)
+        user32 = ctypes.windll.user32
+        if not user32.RegisterHotKey(None, HOTKEY_TEST_ID, mods, code):
+            return False
+        user32.UnregisterHotKey(None, HOTKEY_TEST_ID)
+        return True
+    except Exception:
+        return False
+
+
+class GlobalHotkeyListener:
+    """
+    Слушатель глобальной горячей клавиши на чистом ctypes/WinAPI (v19).
+
+    Внутри собственного daemon-потока регистрирует хоткей через
+    RegisterHotKey (hwnd=None — сообщение WM_HOTKEY приходит в очередь
+    сообщений этого же потока) и опрашивает очередь PeekMessageW. При
+    срабатывании вызывает callback через root.after(0, callback), то есть
+    безопасно из главного потока Tkinter.
+
+    При stop() / restart() регистрация корректно снимается
+    (UnregisterHotKey). Флаг last_error становится True, если регистрация
+    не удалась (комбинация занята) либо произошла ошибка очереди
+    сообщений.
+    """
+
+    def __init__(
+        self,
+        root: Any,
+        callback: Callable[[], None],
+        modifiers: int,
+        vk: int,
+        hotkey_id: int = HOTKEY_LISTENER_ID,
+    ) -> None:
+        self._root = root
+        self._callback = callback
+        self._modifiers = int(modifiers)
+        self._vk = int(vk)
+        self._hotkey_id = int(hotkey_id)
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._registered = False
+        self.last_error = False
+        self._lock = threading.Lock()
+
+    @property
+    def registered(self) -> bool:
+        """True, если хоткей в данный момент зарегистрирован в системе."""
+        return self._registered
+
+    def start(self) -> None:
+        """Запускает слушатель: фоновый daemon-поток с циклом сообщений."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return  # уже запущен — повторный старт игнорируется
+            self._stop_event.clear()
+            self.last_error = False
+            self._thread = threading.Thread(
+                target=self._run, name="GlobalHotkeyListener", daemon=True
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        """Останавливает слушатель и снимает регистрацию хоткея."""
+        with self._lock:
+            self._stop_event.set()
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._registered = False
+
+    def restart(self, modifiers: int, vk: int) -> None:
+        """Перерегистрирует хоткей с новой комбинацией: stop -> параметры -> start."""
+        self._modifiers = int(modifiers)
+        self._vk = int(vk)
+        self.stop()
+        self.start()
+
+    def _invoke_callback(self) -> None:
+        """Перенаправляет callback в главный поток Tkinter через root.after."""
+        try:
+            self._root.after(0, self._callback)
+        except Exception:
+            self.last_error = True
+
+    def _run(self) -> None:
+        """Цикл фонового потока: регистрация хоткея и опрос очереди сообщений."""
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        mods = self._modifiers | MOD_NOREPEAT
+        try:
+            if not user32.RegisterHotKey(None, self._hotkey_id, mods, self._vk):
+                # Комбинация занята другой программой или системной службой
+                self.last_error = True
+                self._registered = False
+                return
+            self._registered = True
+        except Exception:
+            self.last_error = True
+            self._registered = False
+            return
+
+        msg = wintypes.MSG()
+        try:
+            while not self._stop_event.is_set():
+                # PeekMessageW(..., PM_REMOVE=1) — вынуть сообщение из очереди
+                result = user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1)
+                if result == -1:
+                    self.last_error = True
+                    break
+                if result == 0:
+                    # Очередь пуста — короткое ожидание сигнала остановки
+                    if self._stop_event.wait(0.05):
+                        break
+                    continue
+                if msg.message == WM_HOTKEY and int(msg.wParam) == self._hotkey_id:
+                    self._invoke_callback()
+        finally:
+            try:
+                user32.UnregisterHotKey(None, self._hotkey_id)
+            except Exception:
+                pass
+            self._registered = False
+
+
 class SystemTrayIcon:
     """
     Иконка системного трея Windows на чистом ctypes.
@@ -3510,6 +3857,10 @@ LOCALIZATION_HELP: List[str] = [
 LONG_TEXT_KEYS: Tuple[str, ...] = (
     "loc.restored",
     "dlg.custom_lang.message",
+    # v19: длинные строки диалога глобальной горячей клавиши
+    "hotkey.hint_rules",
+    "hotkey.status_busy",
+    "hotkey.startup_busy",
 )
 
 
@@ -3581,6 +3932,20 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "menu.about": "О программе",
             "menu.support": "Поддержать автора",
             "menu.exit": "Выход",
+            # ---- v19: глобальная горячая клавиша ----
+            "menu.hotkey": "Горячая клавиша...",
+            "hotkey.title": "Горячая клавиша вызова",
+            "hotkey.prompt": "Нажмите желаемую комбинацию клавиш:",
+            "hotkey.hint_rules": "Допустимы сочетания с Ctrl, Alt, Shift, Win или одиночные F1–F12, Pause.",
+            "hotkey.none": "Отключена",
+            "hotkey.status_free": "✓ Комбинация свободна",
+            "hotkey.status_busy": "⚠ Комбинация занята системой или другой программой",
+            "hotkey.status_invalid": "Добавьте Ctrl, Alt, Win или выберите F1–F12",
+            "hotkey.status_disabled": "Глобальный вызов по клавише будет отключён",
+            "hotkey.btn_clear": "Отключить",
+            "hotkey.btn_default": "Назначить (Ctrl+Alt+Z)",
+            "hotkey.saved": "Горячая клавиша назначена: {hotkey}",
+            "hotkey.startup_busy": "Горячая клавиша {hotkey} занята другой программой",
             # ---- Темы оформления ----
             "theme.windows": "Стандартная Windows",
             "theme.day": "День",
@@ -3814,6 +4179,20 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "menu.about": "About",
             "menu.support": "Support the author",
             "menu.exit": "Exit",
+            # ---- v19: global hotkey ----
+            "menu.hotkey": "Global Hotkey...",
+            "hotkey.title": "Global Hotkey",
+            "hotkey.prompt": "Press desired key combination:",
+            "hotkey.hint_rules": "Use combinations with Ctrl, Alt, Shift, Win or single F1–F12, Pause.",
+            "hotkey.none": "Disabled",
+            "hotkey.status_free": "✓ Shortcut is available",
+            "hotkey.status_busy": "⚠ Shortcut is already in use by system or another app",
+            "hotkey.status_invalid": "Add Ctrl, Alt, Win or choose F1–F12",
+            "hotkey.status_disabled": "Global hotkey wake-up will be disabled",
+            "hotkey.btn_clear": "Disable",
+            "hotkey.btn_default": "Set Ctrl+Alt+Z",
+            "hotkey.saved": "Global hotkey assigned: {hotkey}",
+            "hotkey.startup_busy": "Global hotkey {hotkey} is already in use",
             # ---- Themes ----
             "theme.windows": "Standard Windows",
             "theme.day": "Day",
