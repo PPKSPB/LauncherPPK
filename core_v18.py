@@ -3784,6 +3784,8 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "hint.export": "Экспорт настроек сохраняет назначения кнопок в резервный файл.",
             "hint.import": "Импорт настроек загружает назначения кнопок из сохранённого файла.",
             "hint.esc": "Esc во время перетаскивания отменяет операцию.",
+            # Сборка Hover Hint Bar: подсказка при наведении на пустую ячейку сетки
+            "hint.hover.empty": "Пустая ячейка — нажмите ЛКМ или ПКМ, чтобы назначить программу или службу",
         },
     },
     "en": {
@@ -4011,6 +4013,8 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "hint.export": "Export settings saves button assignments to a backup file.",
             "hint.import": "Import settings loads button assignments from a saved file.",
             "hint.esc": "Esc cancels the operation while dragging.",
+            # Hover Hint Bar: tip for hovering an empty grid cell
+            "hint.hover.empty": "Empty slot — left-click or right-click to assign a program or service",
         },
     },
 }

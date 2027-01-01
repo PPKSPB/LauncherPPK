@@ -50,6 +50,7 @@ from core_v18 import (
     KIND_EMPTY,
     KIND_FILE,
     KIND_SERVICE,
+    KIND_URL,
     LocalizationManager,
     MAX_GRID,
     MAX_LANGUAGES,
@@ -265,6 +266,7 @@ class GridTile:
         on_press: Optional[Any] = None,
         on_motion: Optional[Any] = None,
         on_release: Optional[Any] = None,
+        on_hover: Optional[Any] = None,
     ) -> None:
         self.index = index
         self.on_left_click = on_left_click
@@ -273,6 +275,8 @@ class GridTile:
         self.on_press = on_press
         self.on_motion = on_motion
         self.on_release = on_release
+        # Hover Hint Bar: коллбэк наведения (index при входе, None при выходе)
+        self.on_hover = on_hover
         self._hovered = False
         self._bg_normal = "#FFFFFF"
         self._bg_hover = "#E5F1FB"
@@ -316,6 +320,20 @@ class GridTile:
             widget.bind("<B1-Motion>", self._on_motion)
             widget.bind("<ButtonRelease-1>", self._on_release)
             widget.bind("<Button-3>", self._on_rclick)
+
+        # Hover Hint Bar: привязка наведения ко ВСЕМ виджетам плитки,
+        # включая внешнюю рамку, — подсказка не мигает при переходе
+        # курсора с рамки плитки на её текст или иконку
+        self._hover_widgets = (
+            self.border_frame,
+            self.inner,
+            self.icon_lbl,
+            self.text_lbl,
+            self.admin_lbl,
+        )
+        for widget in self._hover_widgets:
+            widget.bind("<Enter>", self._on_hover_enter, add="+")
+            widget.bind("<Leave>", self._on_hover_leave, add="+")
 
     def render(
         self,
@@ -404,6 +422,23 @@ class GridTile:
     def _on_leave(self, _event: tk.Event) -> None:
         self._hovered = False
         self._apply_bg(self._bg_normal)
+
+    def _on_hover_enter(self, _event: tk.Event) -> None:
+        # Hover Hint Bar: вход курсора в пределы плитки — показываем подсказку
+        if self.on_hover is not None:
+            self.on_hover(self.index)
+
+    def _on_hover_leave(self, event: tk.Event) -> None:
+        # Hover Hint Bar: подсказку очищаем, только если курсор действительно
+        # покинул пределы плитки (переход между дочерними виджетами игнорируем)
+        if self.on_hover is None:
+            return
+        try:
+            under = self.border_frame.winfo_containing(event.x_root, event.y_root)
+        except tk.TclError:
+            under = None
+        if under not in self._hover_widgets:
+            self.on_hover(None)
 
     def _on_press(self, event: tk.Event) -> None:
         self._apply_bg(self._bg_active)
@@ -652,6 +687,30 @@ class LauncherApp:
         self.top_sep = tk.Frame(self.root, height=1)
         self.top_sep.pack(fill="x")
 
+        # Hover Hint Bar: нижний статус-бар подсказок по наведению на плитку.
+        # bottom_bar упакован первым, поэтому при side="bottom" он оказывается
+        # ближе всего к нижнему краю окна, а разделитель bottom_sep ложится
+        # прямо над ним — симметрично top_sep под верхней панелью.
+        # pack_propagate(False) фиксирует высоту панели ровно в 38 px, чтобы
+        # она не прыгала между 1 и 2 строками текста подсказки.
+        self.bottom_bar = tk.Frame(self.root, height=38)
+        self.bottom_bar.pack(side="bottom", fill="x")
+        self.bottom_bar.pack_propagate(False)
+        self.bottom_sep = tk.Frame(self.root, height=1)
+        self.bottom_sep.pack(side="bottom", fill="x")
+
+        # Label подсказки: fill="both" + expand=True при anchor="w" и pady=0
+        # дают точную вертикальную центровку текста (1 и 2 строки) — верхний
+        # отступ над первой строкой равен нижнему отступу под последней.
+        self.bottom_hint_label = tk.Label(
+            self.bottom_bar,
+            text="",
+            anchor="w",
+            justify="left",
+            font=FONT_TOP,
+        )
+        self.bottom_hint_label.pack(side="left", fill="both", expand=True, padx=10, pady=0)
+
         # Контейнер сетки кнопок
         self.grid_frame = tk.Frame(self.root, padx=10, pady=10)
         self.grid_frame.pack()
@@ -876,6 +935,7 @@ class LauncherApp:
                     on_press=self._on_tile_press,
                     on_motion=self._on_tile_motion,
                     on_release=self._on_tile_release,
+                    on_hover=self._on_tile_hover,
                 )
                 tile.border_frame.grid(row=r, column=c, padx=4, pady=4)
                 self.tiles.append(tile)
@@ -966,6 +1026,8 @@ class LauncherApp:
         except tk.TclError:
             state = "normal"
         w = self.root.winfo_reqwidth()
+        # winfo_reqheight() уже включает фиксированную высоту bottom_bar
+        # (38 px) и bottom_sep (1 px), поэтому запас прибавлять не нужно
         h = self.root.winfo_reqheight()
         if state != "normal":
             # Окно скрыто или свёрнуто — обновляем только размер
@@ -984,6 +1046,12 @@ class LauncherApp:
         self.top_bar.configure(bg=t["panel_bg"])
         self.top_sep.configure(bg=t["border"])
         self.grid_frame.configure(bg=t["bg"])
+
+        # Hover Hint Bar: фон панели — как у верхней панели, разделитель —
+        # цвет границы темы, текст подсказки приглушённым цветом
+        self.bottom_sep.configure(bg=t["border"])
+        self.bottom_bar.configure(bg=t["panel_bg"])
+        self.bottom_hint_label.configure(bg=t["panel_bg"], fg=t["fg_muted"])
 
         self.options_btn.configure(
             bg=t["panel_bg"],
@@ -1040,6 +1108,43 @@ class LauncherApp:
             tile.render(slot, t, icon_img, layout, unavailable=unavailable,
                         localization=self.localization,
                         admin_icon=self._uac_shield_icon)
+
+    def _on_tile_hover(self, index: Optional[int]) -> None:
+        """
+        Hover Hint Bar: показывает в нижнем статус-баре подсказку по плитке,
+        на которую наведён курсор (index), или очищает её (index is None).
+
+        Пустая ячейка — подсказка «hint.hover.empty»; встроенная служба —
+        локализованное описание тем же хелпером get_service_description(),
+        что и живой футер AssignDialog; программа/файл или URL — целевой
+        путь запуска. Перенос текста в 2 строки для узкой сетки 2x2 задаётся
+        wraplength прямо при configure (без привязки <Configure> к bottom_bar).
+        """
+        if index is None:
+            self.bottom_hint_label.configure(text="")
+            return
+
+        slots = self.config["slots"]
+        slot = slots[index] if 0 <= index < len(slots) else None
+        kind = slot.get("kind", KIND_EMPTY) if isinstance(slot, dict) else KIND_EMPTY
+
+        if kind == KIND_SERVICE:
+            hint_text = get_service_description(
+                str(slot.get("service_id", "")), self.localization
+            )
+        elif kind in (KIND_FILE, KIND_URL):
+            # Показываем сам путь/адрес запуска (аргументы без лишнего шума)
+            hint_text = str(slot.get("target", "")).strip()
+        else:
+            hint_text = self.tr("hint.hover.empty")
+
+        # Доступная ширина: фактический размер панели, а если она ещё не
+        # отрисована (ширина 1) — размер окна; минус 20 px — горизонтальный запас
+        w = self.bottom_bar.winfo_width()
+        if w <= 1:
+            w = self.root.winfo_width()
+        wrap = max(140, w - 20)
+        self.bottom_hint_label.configure(text=hint_text, wraplength=wrap)
 
     def _center_main_window(self) -> None:
         self.root.update_idletasks()
