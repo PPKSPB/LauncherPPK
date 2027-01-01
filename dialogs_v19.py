@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v18 — модуль диалоговых окон (dialogs_v18.py), релиз 1.0.0-beta.5.
+LauncherPPK v19 — модуль диалоговых окон (dialogs_v19.py), релиз 1.0.0-beta.5.
 Содержит:
 - модальные диалоги с кнопкой «Отмена» строго крайней справа;
 - кастомный выпадающий список выбора действия с защитой от координат (0, 0),
@@ -33,7 +33,7 @@ import webbrowser
 from tkinter import filedialog, ttk
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from core_v18 import (
+from core_v19 import (
     APP_AUTHOR,
     APP_NAME,
     APP_RELEASE_DATE,

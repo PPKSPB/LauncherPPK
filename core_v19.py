@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v18 — модуль ядра (core_v18.py), релиз 1.0.0-beta.5.
+LauncherPPK v19 — модуль ядра (core_v19.py), релиз 1.0.0-beta.5.
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -50,8 +50,8 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.6"
-APP_RELEASE_DATE = "01.01.2027"
+APP_VERSION = "1.0.0-beta.7"
+APP_RELEASE_DATE = "02.01.2027"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 SUPPORT_URL = "https://boosty.to/p_p_k"
@@ -2742,8 +2742,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v18.py, расположенному рядом с core_v18.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v18.py")
+    """Возвращает путь к main_v19.py, расположенному рядом с core_v19.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v19.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:

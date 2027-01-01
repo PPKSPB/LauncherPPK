@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['main_v18.py'],
+    ['main_v19.py'],
     pathex=[],
     binaries=[],
     datas=[('assets/launcher.ico', 'assets'), ('assets/themes', 'assets/themes')],
