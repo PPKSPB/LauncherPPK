@@ -298,12 +298,16 @@ def _build_led_icon(state: str, bg_hex: str) -> tk.PhotoImage:
     bg_g = int(hex_part[2:4], 16)
     bg_b = int(hex_part[4:6], 16)
 
+    # Оптимизация: цвета пикселей собираются в 9 строк формата "{c1 c2 ...}"
+    # и записываются одним вызовом img.put (вместо 81 отдельного вызова).
+    rows: List[str] = []
     for y in range(9):
+        row_colors: List[str] = []
         for x in range(9):
             d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
             if d > r + 0.6:
                 # Прозрачный фон под текущее состояние кнопки.
-                img.put(bg_hex, (x, y))
+                row_colors.append(bg_hex)
                 continue
 
             # Цвет тела светодиода.
@@ -338,7 +342,10 @@ def _build_led_icon(state: str, bg_hex: str) -> tk.PhotoImage:
             r_ = max(0, min(255, fr))
             g_ = max(0, min(255, fg))
             b_ = max(0, min(255, fb))
-            img.put(f"#{r_:02x}{g_:02x}{b_:02x}", (x, y))
+            row_colors.append(f"#{r_:02x}{g_:02x}{b_:02x}")
+        rows.append("{" + " ".join(row_colors) + "}")
+
+    img.put(" ".join(rows))
 
     _LED_ICON_CACHE[key] = img
     return img
@@ -726,6 +733,9 @@ class LauncherApp:
         # Атрибуты создаются до _apply_theme(), который вызывает _refresh_tiles()
         # и, в свою очередь, _update_running_indicators().
         self._proc_poll_id: Optional[str] = None
+        # ID отложенного вызова _update_running_indicators (after 15 мс),
+        # чтобы окно появлялось мгновенно без опроса процессов в mainloop.
+        self._indicator_after_id: Optional[str] = None
         # Сборка 20: состояние индикаторов плиток ("hidden"/"off"/"on")
         # и кэш признаков недоступных слотов из _compute_grid_metrics().
         self._tile_indicator_states: Dict[int, str] = {}
@@ -1390,6 +1400,21 @@ class LauncherApp:
                 self._tile_indicator_states[idx] = state
                 tile.set_indicator_state(state)
 
+    def _schedule_update_running_indicators(self) -> None:
+        """Планирует отложенное (через 15 мс) обновление индикаторов процессов.
+
+        Повторные вызовы до срабатывания таймера игнорируются (один ID),
+        чтобы не дублировать опрос процессов при серии событий <Map>.
+        """
+        if self._indicator_after_id is not None:
+            return
+
+        def _run() -> None:
+            self._indicator_after_id = None
+            self._update_running_indicators()
+
+        self._indicator_after_id = self.root.after(15, _run)
+
     def _schedule_process_poll(self) -> None:
         """Планирует следующий опрос запущенных процессов (раз в 1500 мс)."""
         self._proc_poll_id = self.root.after(1500, self._poll_running_processes)
@@ -1507,8 +1532,12 @@ class LauncherApp:
         else:
             self._quit_app()
 
-    def _on_unmap(self, _event: tk.Event) -> None:
+    def _on_unmap(self, event: Optional[tk.Event] = None) -> None:
         """Сворачивание в трей при нажатии стандартной кнопки сворачивания."""
+        # Оптимизация: игнорируем события дочерних виджетов (130+ плиток),
+        # обрабатываем только Unmap корневого окна.
+        if event is not None and event.widget is not self.root:
+            return
         # Сборка 13.004: при сворачивании/скрытии окна отменяем таймеры
         # подсказок для экономии CPU, но НЕ удаляем текущий текст —
         # при восстановлении прокрутка возобновится с текущей позиции
@@ -1546,8 +1575,9 @@ class LauncherApp:
         self.root.focus_force()
         # Убираем иконку из трея, чтобы не дублировать окно на панели задач
         self.tray.hide()
-        # Сборка 20: мгновенное обновление точек запущенных процессов при показе окна
-        self._update_running_indicators()
+        # Сборка 20: обновление точек запущенных процессов при показе окна
+        # откладывается на 15 мс, чтобы окно появлялось мгновенно.
+        self._schedule_update_running_indicators()
         # Сборка 13.004: возобновление бегущей строки подсказок
         # (дублирующая привязка <Map> защищена от повторного планирования)
         self._resume_or_restart_hints()
@@ -1977,12 +2007,17 @@ class LauncherApp:
                 HINT_SKIP_DELAY_MS, self._show_next_hint
             )
 
-    def _on_map(self, _event: tk.Event) -> None:
+    def _on_map(self, event: Optional[tk.Event] = None) -> None:
         """Восстановление окна (из свёрнутого состояния или из трея):
         возобновление прокрутки подсказки или планирование следующей."""
+        # Оптимизация: игнорируем события дочерних виджетов (130+ плиток),
+        # обрабатываем только Map корневого окна.
+        if event is not None and event.widget is not self.root:
+            return
         self._resume_or_restart_hints()
-        # Сборка 20: мгновенное обновление точек запущенных процессов при показе окна
-        self._update_running_indicators()
+        # Сборка 20: обновление точек запущенных процессов при показе окна
+        # откладывается на 15 мс, чтобы окно появлялось мгновенно.
+        self._schedule_update_running_indicators()
 
     # ==================== Чекбоксы подменю «Windows» ====================
 

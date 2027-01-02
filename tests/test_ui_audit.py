@@ -16,7 +16,10 @@ LauncherPPK — автоматический UI-аудитор (tests/test_ui_au
     плитки — нативные tk.Menu: состояние «Запускать свёрнутым»
     (disabled/normal), переключение автозапуска и привязка переменных;
   • test_assign_dialog_url_adaptive_fields — скрытие «Аргументов» и UAC
-    при выборе типа URL.
+    при выборе типа URL;
+  • test_grid_switch_speed_2x2_5x5 — скорость переключения сетки
+    2x2 -> 5x5 -> 2x2 (3 цикла, замер time.perf_counter(), среднее
+    <= 150.0 мс), все 25 слотов заполнены службами из SERVICES.
 
 Изоляция (AGENTS.md §6), 4 уровня в setUp/tearDown каждого теста:
   1) все пути каталога данных подменяются на tempfile.TemporaryDirectory
@@ -57,6 +60,10 @@ import main_v19
 
 REPORT_DIR = os.path.join(PROJECT_ROOT, "Test_Results")
 REPORT_PATH = os.path.join(REPORT_DIR, "audit_report.md")
+
+# Метрики производительности для отчёта: заполняются тестами,
+# печатаются в разделе «Производительность» audit_report.md.
+AUDIT_METRICS: dict = {}
 
 # «Сырой» ключ локализации, просочившийся в текст интерфейса
 # (виды: menu.*, dlg.*, btn.*, dialog.* и другие префиксы проекта).
@@ -132,6 +139,19 @@ class IsolatedUITestBase(unittest.TestCase):
 
     def tearDown(self):
         try:
+            # Отмена висющих after-таймеров LauncherApp (опрос процессов
+            # и отложенное обновление индикаторов), чтобы после
+            # root.destroy() не возникало «invalid command name» в Tk.
+            app = getattr(self, "_last_app", None)
+            if app is not None:
+                for attr in ("_proc_poll_id", "_indicator_after_id"):
+                    after_id = getattr(app, attr, None)
+                    if after_id is not None:
+                        try:
+                            self.root.after_cancel(after_id)
+                        except Exception:
+                            pass
+                        setattr(app, attr, None)
             root = getattr(self, "root", None)
             if root is not None:
                 root.destroy()
@@ -166,6 +186,8 @@ class IsolatedUITestBase(unittest.TestCase):
             activate_event=None,
             localization=self._make_localization(lang),
         )
+        # Запоминаем экземпляр: tearDown отменяет его after-таймеры.
+        self._last_app = app
         # LauncherApp в конце __init__ показывает окно — скрываем снова.
         self.root.withdraw()
         return app
@@ -816,6 +838,58 @@ class TestUIAudit(IsolatedUITestBase):
         results = self._run_assign_dialog(drive)
         self._assert_results(results)
 
+    # ==================== 7. скорость переключения сетки 2x2 <-> 5x5 ====================
+
+    def test_grid_switch_speed_2x2_5x5(self):
+        # Все 25 слотов заполнены встроенными службами из SERVICES:
+        # resize_slots подменён шаблоном, возвращающим полный список
+        # (при сжатии потерь нет — диалог подтверждения не вызывается).
+        full_slots = [
+            core_v19.make_service_slot(svc["id"]) for svc in core_v19.SERVICES
+        ]
+        self.assertEqual(len(full_slots), len(core_v19.SERVICES))
+        self.assertEqual(len(full_slots), 25)
+        self._start_patch(mock.patch.object(
+            main_v19, "resize_slots",
+            side_effect=lambda _old, _or, _oc, nr, nc: (
+                list(full_slots[: nr * nc]), 0)))
+        # Страховка: даже при потере слотов модальный диалог не блокирует тест.
+        self._start_patch(mock.patch.object(
+            main_v19, "ask_confirm_dialog", return_value=True))
+
+        # Изолированный экземпляр со стартовой сеткой 2x2 (default_config).
+        app = self._make_app()
+        self.assertEqual(
+            (int(app.config["rows"]), int(app.config["cols"])),
+            (core_v19.MIN_GRID, core_v19.MIN_GRID),
+            "Стартовая сетка должна быть 2x2")
+
+        # Прогревочный кадр: первая отрисовка и кэш иконок/светодиодов.
+        app.root.update()
+
+        # 3 цикла переключения 2x2 -> 5x5 -> 2x2; замеряется только
+        # переход 2x2 -> 5x5 (включая app.root.update()).
+        limit_ms = 150.0
+        times_ms = []
+        for _ in range(3):
+            start = time.perf_counter()
+            app._on_change_grid(core_v19.MAX_GRID, core_v19.MAX_GRID)
+            app.root.update()
+            times_ms.append((time.perf_counter() - start) * 1000.0)
+            app._on_change_grid(core_v19.MIN_GRID, core_v19.MIN_GRID)
+            app.root.update()
+
+        avg_ms = sum(times_ms) / len(times_ms)
+        AUDIT_METRICS["grid_switch_2x2_5x5"] = {
+            "times_ms": times_ms,
+            "avg_ms": avg_ms,
+            "limit_ms": limit_ms,
+        }
+        self.assertLessEqual(
+            avg_ms, limit_ms,
+            "Среднее время переключения 2x2 -> 5x5 {:.1f} мс превышает "
+            "норматив {:.1f} мс".format(avg_ms, limit_ms))
+
 
 class _AuditTestResult(unittest.TextTestResult):
     """TextTestResult со сбором статусов PASS/FAIL по каждому тесту
@@ -897,6 +971,25 @@ def _write_audit_report(result):
         detail_text = "; ".join(details) if details else "PASS"
         lines.append("| {} | {} | {} ({}) |".format(index, test_id, overall, detail_text))
     lines.append("")
+
+    # Раздел «Производительность»: метрики, собранные тестами.
+    grid_metrics = AUDIT_METRICS.get("grid_switch_2x2_5x5")
+    if grid_metrics is not None:
+        lines.append("## Производительность")
+        lines.append("")
+        lines.append(
+            "| Метрика | Замеры, мс | Среднее, мс | Норматив | Статус |")
+        lines.append("|---------|-----------|-------------|----------|--------|")
+        times = ", ".join(
+            "{:.1f}".format(value) for value in grid_metrics["times_ms"])
+        status = (
+            "PASS" if grid_metrics["avg_ms"] <= grid_metrics["limit_ms"]
+            else "FAIL")
+        lines.append(
+            "| Переключение сетки 2x2 -> 5x5 | {} | {:.1f} | <= {:.1f} | {} |".format(
+                times, grid_metrics["avg_ms"],
+                grid_metrics["limit_ms"], status))
+        lines.append("")
 
     with open(REPORT_PATH, "w", encoding="utf-8") as stream:
         stream.write("\n".join(lines))
