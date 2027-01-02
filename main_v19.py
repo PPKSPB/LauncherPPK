@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core_v19 import (
     APP_DIR,
+    APP_BUILD,
     APP_TITLE,
     APP_VERSION,
     BUILTIN_LOCALIZATIONS,
@@ -651,7 +652,7 @@ class LauncherApp:
     ) -> None:
         self.root = root
         self.root.withdraw()
-        self.root.title(f"{APP_TITLE} {APP_VERSION}")
+        self.root.title(f"{APP_TITLE} {APP_VERSION} (build {APP_BUILD})")
         self.root.resizable(False, False)
         apply_window_icon(self.root)
 
@@ -1394,14 +1395,15 @@ class LauncherApp:
                 state = "hidden"
             elif kind == KIND_FILE:
                 procs = resolve_slot_process_names(slot)
-                if procs:
-                    state = "on" if bool(procs & running_procs) else "off"
+                script_tokens = resolve_slot_script_tokens(slot)
+                if not procs and not script_tokens:
+                    state = "hidden"
                 else:
-                    script_tokens = resolve_slot_script_tokens(slot)
-                    if script_tokens:
-                        state = "on" if is_script_window_running(script_tokens, console_titles) else "off"
-                    else:
-                        state = "hidden"
+                    is_run = bool(procs & running_procs) or (
+                        bool(script_tokens)
+                        and is_script_window_running(script_tokens, console_titles)
+                    )
+                    state = "on" if is_run else "off"
             else:
                 # KIND_SERVICE: «поиск» не имеет собственного окна — скрыт.
                 sid = str(slot.get("service_id", ""))

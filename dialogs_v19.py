@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from core_v19 import (
     APP_AUTHOR,
+    APP_BUILD,
     APP_NAME,
     APP_RELEASE_DATE,
     APP_SITE,
@@ -1411,7 +1412,7 @@ def show_about_dialog(
     # Заголовок и крупная строка с названием и версией
     tk.Label(
         win,
-        text=f"{APP_NAME} v{APP_VERSION}",
+        text=f"{APP_NAME} v{APP_VERSION} (build {APP_BUILD})",
         font=("Segoe UI", 13, "bold"),
         fg=theme["fg"],
         bg=theme["bg"],

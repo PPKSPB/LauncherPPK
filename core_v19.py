@@ -52,6 +52,7 @@ from urllib.parse import urlparse
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
 APP_VERSION = "1.0.0"
+APP_BUILD = "22"
 APP_RELEASE_DATE = "02.01.2027"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
@@ -1441,30 +1442,43 @@ def _extract_target_from_lnk(lnk_path: str) -> str:
         # UTF-16LE-строки (печатный символ + нулевой байт подряд).
         for match in re.findall(rb"(?:[\x20-\x7e]\x00){4,}", data):
             candidates.add(match.decode("utf-16-le", "ignore"))
-        full_path_hit = ""
-        fallback = ""
+        # Сборка 22: приоритет .bat / .cmd над .exe — путь к значку
+        # в ярлыке не должен перебивать .bat-скрипт.
+        full_script = ""
+        full_exe = ""
+        fallback_script = ""
+        fallback_exe = ""
         for text in candidates:
             name = text.strip().strip('"').strip("'")
             if "\\" not in name and "/" not in name:
                 # Одиночные имена без каталога — только резервный вариант.
                 base = name.lower()
-                if base.endswith(_LNK_TARGET_EXTS) and not fallback:
-                    fallback = base
+                if base.endswith(_LNK_TARGET_EXTS):
+                    if base.endswith((".bat", ".cmd")):
+                        fallback_script = fallback_script or base
+                    else:
+                        fallback_exe = fallback_exe or base
                 continue
             base = os.path.basename(name.replace("/", "\\")).lower()
             if not base.endswith(_LNK_TARGET_EXTS):
                 continue
+            is_script = base.endswith((".bat", ".cmd"))
             # Приоритет: полный путь с буквой диска или UNC-путь.
             if (
                 re.match(r"^[A-Za-z]:\\", name)
                 or name.startswith("\\\\")
                 or name.startswith("//")
             ):
-                full_path_hit = base
-                break
-            if not fallback:
-                fallback = base
-        result = full_path_hit or fallback
+                if is_script:
+                    full_script = full_script or base
+                else:
+                    full_exe = full_exe or base
+                continue
+            if is_script:
+                fallback_script = fallback_script or base
+            else:
+                fallback_exe = fallback_exe or base
+        result = full_script or full_exe or fallback_script or fallback_exe
     except OSError:
         result = ""
     if cache_key is not None:
@@ -1621,22 +1635,26 @@ def _collect_console_window_info(
     return proc_name, class_name
 
 
-def get_running_script_tokens() -> Set[str]:
+def _enum_visible_top_level_windows() -> List[Tuple[int, str]]:
     """
-    Сборка 21: собирает заголовки (в нижнем регистре) всех видимых открытых
-    консольных окон Windows верхнего уровня. Окно считается консольным, если
-    принадлежит процессу из _CONSOLE_HOST_PROCS или имеет класс
-    ConsoleWindowClass / CASCADIA_HOSTING_WINDOW_CLASS. На других ОС или при
-    ошибке возвращает пустое множество.
+    Сборка 22: обход видимых окон верхнего уровня Windows, ограниченный
+    только консольными окнами (процесс из _CONSOLE_HOST_PROCS либо класс
+    ConsoleWindowClass / CASCADIA_HOSTING_WINDOW_CLASS). Фильтры:
+    IsWindowVisible, отсутствие окна-владельца (GW_OWNER = 4),
+    GetWindowTextLengthW > 0, pid != os.getpid() (исключаются собственные
+    окна LauncherPPK). Возвращает список пар (hwnd, title_lower).
+
+    На других ОС или при ошибке возвращается пустой список.
     """
     if os.name != "nt":
-        return set()
-    titles: Set[str] = set()
+        return []
+    results: List[Tuple[int, str]] = []
     try:
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        own_pid = os.getpid()
         enum_proc_type = ctypes.WINFUNCTYPE(
             ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
         )
@@ -1650,52 +1668,70 @@ def get_running_script_tokens() -> Set[str]:
                     return True
                 if user32.GetWindowTextLengthW(hwnd) == 0:
                     return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == own_pid:
+                    return True  # Пропускаем окна собственного процесса.
                 proc_name, class_name = _collect_console_window_info(
                     hwnd, user32, kernel32, wintypes
                 )
-                is_console = (
+                if not (
                     proc_name in _CONSOLE_HOST_PROCS
                     or class_name in _CONSOLE_WINDOW_CLASSES
-                )
-                if is_console:
-                    title_buf = ctypes.create_unicode_buffer(512)
-                    user32.GetWindowTextW(hwnd, title_buf, 512)
-                    title = title_buf.value.strip().lower()
-                    if title:
-                        titles.add(title)
+                ):
+                    return True
+                title_buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, title_buf, 512)
+                title = title_buf.value.strip().lower()
+                if title:
+                    results.append((hwnd, title))
             except Exception:
                 pass
             return True
 
         user32.EnumWindows(enum_proc_type(_enum_proc), 0)
     except Exception:
-        return set()
-    return titles
+        return []
+    return results
 
 
-def is_script_window_running(
-    tokens: Set[str], console_titles: List[str]
-) -> bool:
+def get_running_script_tokens() -> Set[str]:
     """
-    Сборка 21: проверяет, что хотя бы один токен скрипта встречается
-    в заголовке одного из активных консольных окон (см.
-    get_running_script_tokens). Возвращает True / False.
+    Сборка 22: собирает заголовки (в нижнем регистре) всех видимых открытых
+    консольных окон Windows верхнего уровня. Окно считается консольным, если
+    принадлежит процессу из _CONSOLE_HOST_PROCS или имеет класс
+    ConsoleWindowClass / CASCADIA_HOSTING_WINDOW_CLASS (детерминированная
+    проверка без эвристик по названиям слотов). На других ОС или при ошибке
+    возвращает пустое множество.
+    """
+    return {title for _hwnd, title in _enum_visible_top_level_windows()}
+
+
+def is_script_window_running(tokens: Set[str], console_titles: List[str]) -> bool:
+    """
+    Сборка 22: детерминированная проверка — возвращает True, если хотя бы
+    один токен скрипта (stem / base_name файла .bat / .cmd из
+    resolve_slot_script_tokens) встречается в заголовке одного из активных
+    консольных окон (см. get_running_script_tokens). Эвристики по словам
+    названия слота кнопки удалены.
     """
     if not tokens or not console_titles:
         return False
-    for token in tokens:
-        for title in console_titles:
-            if token in title:
-                return True
+    for title in console_titles:
+        title_lower = title.lower()
+        if any(token in title_lower for token in tokens):
+            return True
     return False
 
 
 def _find_script_console_window(tokens: Set[str]) -> int:
     """
-    Сборка 21: ищет видимое консольное окно верхнего уровня (процесс из
+    Сборка 22: ищет видимое консольное окно верхнего уровня (процесс из
     _CONSOLE_HOST_PROCS либо класс ConsoleWindowClass /
     CASCADIA_HOSTING_WINDOW_CLASS), заголовок которого содержит один из
-    токенов скрипта. Возвращает HWND найденного окна либо 0.
+    токенов скрипта (stem / base_name файла .bat / .cmd). Возвращает
+    HWND найденного окна либо 0. Эвристики по словам названия слота
+    кнопки удалены.
     """
     if os.name != "nt" or not tokens:
         return 0
@@ -1731,7 +1767,9 @@ def _find_script_console_window(tokens: Set[str]) -> int:
                 title_buf = ctypes.create_unicode_buffer(512)
                 user32.GetWindowTextW(hwnd, title_buf, 512)
                 title = title_buf.value.strip().lower()
-                if title and any(tok in title for tok in tokens):
+                if not title:
+                    return True
+                if any(tok in title for tok in tokens):
                     found_hwnd = hwnd
                     return False  # Останавливаем обход — окно найдено.
             except Exception:
@@ -1756,7 +1794,7 @@ _SERVICE_MSC_KEYWORDS = {
 # Апплеты control: окно принадлежит explorer.exe / control.exe,
 # различаем только по заголовку окна.
 _SERVICE_CPL_KEYWORDS = {
-    "control": ("панель управления", "control panel"),
+    "control": ("панель управления", "панели управления", "control panel"),
     "ncpa": ("сетевые подключения", "network connections"),
     "appwiz": ("программы и компоненты", "programs and features"),
     "powercfg": ("электропитание", "power options"),
@@ -1940,6 +1978,8 @@ def _focus_existing_app_window(
     полного пути, при его отсутствии фоллбэчит на совпадение по имени
     процесса. Сборка 21: если окно процесса не найдено и переданы токены
     скрипта (script_tokens), ищет открытое консольное окно по заголовку.
+    Сборка 22: эвристики по словам названия слота кнопки удалены — поиск
+    окна скрипта ведётся только по токенам stem / base_name файла .bat / .cmd.
     Возвращает True, если окно найдено и выведено на передний план.
     """
     if os.name != "nt" or not exe_names:
