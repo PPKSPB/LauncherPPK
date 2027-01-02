@@ -5038,7 +5038,35 @@ class LocalizationManager:
         # Сборка 14.002: автодополнение недостающих встроенных ключей —
         # защищает интерфейс от «сырых» ключей tr() при устаревшем
         # localization.json, созданном до добавления новых ключей.
-        self._merge_missing_builtin_keys(languages)
+        added = self._merge_missing_builtin_keys(languages)
+
+        # Сборка 15.008: актуализация localization.json на диске —
+        # если были добавлены новые встроенные ключи либо в файле нет
+        # служебной памятки "_help", дописываем их в исходный объект
+        # data (значения пользователя и его собственные языки не
+        # трогаем) и атомарно сохраняем файл.
+        if added or "_help" not in data:
+            for code, builtin_block in BUILTIN_LOCALIZATIONS.items():
+                block = data.get(code)
+                if not isinstance(block, dict):
+                    continue
+                strings = block.get("strings")
+                if not isinstance(strings, dict):
+                    continue
+                for key, value in builtin_block["strings"].items():
+                    if key not in strings:
+                        strings[key] = _clamp_translation(key, value)
+            if "_help" not in data:
+                data["_help"] = LOCALIZATION_HELP
+            # Атомарная запись: временный файл + os.replace. Ошибка
+            # записи (например, диск только для чтения) запуск не ломает.
+            try:
+                tmp_path = loc_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, loc_path)
+            except OSError:
+                pass
 
         self.languages = languages
         self.language_names = names
@@ -5047,16 +5075,19 @@ class LocalizationManager:
         return None
 
     @staticmethod
-    def _merge_missing_builtin_keys(languages: Dict[str, Dict[str, str]]) -> None:
+    def _merge_missing_builtin_keys(
+        languages: Dict[str, Dict[str, str]],
+    ) -> bool:
         """
         Дополняет языковые блоки, загруженные из файла, встроенными ключами.
 
-        Для каждого языка, присутствующего в BUILTIN_LOCALIZATIONS, в его
-        словарь добавляются недостающие эталонные ключи (с обрезкой по
-        лимитам длины). Существующие значения пользователя НИКОГДА не
+        Возвращает True, если в словари ru/en был добавлен хотя бы один
+        новый ключ из BUILTIN_LOCALIZATIONS, и False, если изменений
+        не было. Существующие значения пользователя НИКОГДА не
         перезаписываются. Пользовательские языки, отсутствующие во
         встроенном словаре, не изменяются.
         """
+        added = False
         for code, builtin_block in BUILTIN_LOCALIZATIONS.items():
             strings = languages.get(code)
             if strings is None:
@@ -5064,6 +5095,8 @@ class LocalizationManager:
             for key, value in builtin_block["strings"].items():
                 if key not in strings:
                     strings[key] = _clamp_translation(key, value)
+                    added = True
+        return added
 
     def _fail(self, reason: str) -> str:
         """Фиксирует ошибку загрузки и подгружает встроенный словарь в память."""

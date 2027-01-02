@@ -19,7 +19,11 @@ LauncherPPK — автоматический UI-аудитор (tests/test_ui_au
     при выборе типа URL;
   • test_grid_switch_speed_2x2_5x5 — скорость переключения сетки
     2x2 -> 5x5 -> 2x2 (3 цикла, замер time.perf_counter(), среднее
-    <= 150.0 мс), все 25 слотов заполнены службами из SERVICES.
+    <= 150.0 мс), все 25 слотов заполнены службами из SERVICES;
+  • test_localization_auto_sync_new_keys — автоактуализация
+    устаревшего localization.json при загрузке: недостающие встроенные
+    ключи дописываются в файл, пользовательские значения и язык
+    «de» не затираются.
 
 Изоляция (AGENTS.md §6), 4 уровня в setUp/tearDown каждого теста:
   1) все пути каталога данных подменяются на tempfile.TemporaryDirectory
@@ -36,6 +40,7 @@ LauncherPPK — автоматический UI-аудитор (tests/test_ui_au
 """
 
 import datetime
+import json
 import os
 import re
 import sys
@@ -889,6 +894,84 @@ class TestUIAudit(IsolatedUITestBase):
             avg_ms, limit_ms,
             "Среднее время переключения 2x2 -> 5x5 {:.1f} мс превышает "
             "норматив {:.1f} мс".format(avg_ms, limit_ms))
+
+    # ==================== 8. автоактуализация localization.json ====================
+
+    def test_localization_auto_sync_new_keys(self):
+        # Устаревший localization.json во временном каталоге: в блоках
+        # ru/en нет новых ключей (menu.hotkey, hotkey.title), значение
+        # существующего ключа menu.settings изменено пользователем,
+        # добавлен собственный язык «de».
+        old_data = {
+            "ru": {
+                "name": "Русский",
+                "strings": {
+                    "menu.settings": "Мои настройки",
+                },
+            },
+            "en": {
+                "name": "English",
+                "strings": {
+                    "menu.settings": "My Settings",
+                },
+            },
+            "de": {
+                "name": "Deutsch",
+                "strings": {
+                    "menu.settings": "Meine Einstellungen",
+                    "custom.only": "Только мой ключ",
+                },
+            },
+        }
+        temp_path = os.path.join(self.tmp_dir, core_v19.LOCALIZATION_FILENAME)
+        with open(temp_path, "w", encoding="utf-8") as stream:
+            json.dump(old_data, stream, ensure_ascii=False, indent=2)
+
+        loc = core_v19.LocalizationManager()
+        error = loc.load(temp_path)
+        self.assertIsNone(
+            error, "Неожиданная ошибка загрузки устаревшего localization.json")
+
+        # Файл на диске актуализирован: дописаны все недостающие
+        # встроенные ключи блоков ru/en (включая menu.hotkey/hotkey.title).
+        with open(temp_path, "r", encoding="utf-8") as stream:
+            saved = json.load(stream)
+        for code in ("ru", "en"):
+            saved_strings = saved[code]["strings"]
+            self.assertIn(
+                "menu.hotkey", saved_strings,
+                "Ключ menu.hotkey не добавлен в блок {}".format(code))
+            self.assertIn(
+                "hotkey.title", saved_strings,
+                "Ключ hotkey.title не добавлен в блок {}".format(code))
+            for key in core_v19.BUILTIN_LOCALIZATIONS[code]["strings"]:
+                self.assertIn(
+                    key, saved_strings,
+                    "Ключ {} всё ещё отсутствует в блоке {}".format(key, code))
+
+        # Пользовательское значение существующего ключа не перезаписано.
+        self.assertEqual(
+            saved["ru"]["strings"]["menu.settings"], "Мои настройки",
+            "Пользовательский перевод menu.settings перезаписан")
+        self.assertEqual(
+            saved["en"]["strings"]["menu.settings"], "My Settings",
+            "Пользовательский перевод menu.settings (en) перезаписан")
+
+        # Пользовательский язык «de» сохранён полностью, без изменений.
+        self.assertEqual(saved["de"]["name"], "Deutsch")
+        self.assertEqual(
+            saved["de"]["strings"],
+            old_data["de"]["strings"],
+            "Пользовательский язык «de» был изменён автоактуализацией")
+
+        # В файл добавлена служебная памятка «_help».
+        self.assertIn("_help", saved)
+
+        # В памяти менеджеру доступны и дописанные ключи, и значение
+        # пользователя (перезаписи в памяти не произошло).
+        self.assertIn("menu.hotkey", loc.languages["ru"])
+        self.assertEqual(loc.languages["ru"]["menu.settings"], "Мои настройки")
+        self.assertIn("de", loc.languages)
 
 
 class _AuditTestResult(unittest.TextTestResult):
