@@ -4,7 +4,7 @@
 
 [Русский](README.md) · **English**
 
-[![Latest release](https://img.shields.io/github/v/release/PPKSPB/LauncherPPK?include_prereleases&label=version&color=2f6fed)](https://github.com/PPKSPB/LauncherPPK/releases)
+[![Version](https://img.shields.io/badge/version-1.0.0-2f6fed)](https://github.com/PPKSPB/LauncherPPK/releases)
 [![Downloads](https://img.shields.io/github/downloads/PPKSPB/LauncherPPK/total?label=downloads&color=2ea44f)](https://github.com/PPKSPB/LauncherPPK/releases)
 ![Windows 10 & 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d6)
 ![Python stdlib](https://img.shields.io/badge/Python-stdlib%20%C2%B7%20zero%20dependencies-3776ab)
@@ -29,6 +29,9 @@ A compact and fast desktop launcher for Windows 10 and 11. Open 25 built-in Wind
 - **Three color themes** — standard light, a soft warm day (yellow) theme, and a dark night theme.
 - **System tray icon and autostart** — minimize to the clock (when you click the close button or minimize the window), start with Windows, and single-instance protection.
 - **Russian and English interface** — the language is detected automatically from your Windows settings; you can also switch it manually or add your own translation via `localization.json`.
+- **Global hotkey** (default `Ctrl+Alt+Z`) — bring the launcher to the foreground from any window or minimize it with a single shortcut; the binding is keyboard-layout independent, and conflicts with already-occupied combinations are checked automatically when assigning.
+- **Running program & service indicators** — round green dots on tiles show that a program or Windows utility is already running; clicking such a tile brings its open window to the front or minimizes it if the window is maximized.
+- **Careful localization auto-update** — new built-in UI keys are seamlessly added to your `localization.json` when the launcher updates, while all of your custom translations are preserved untouched.
 - **Settings backup** — export and import your entire configuration in a single file.
 
 ## Screenshots
@@ -98,12 +101,12 @@ Every utility has an "About this utility" help window (RMB on the tile → "Abou
 Running from source (requires Python 3.8+, standard library and `tkinter` only — no third-party pip packages are used):
 
 ```
-python main_v18.py
+python main_v19.py
 ```
 
-- `main_v18.py` — entry point, main application window (current v18 module branch)
-- `core_v18.py` — business logic (the module does not use Tkinter)
-- `dialogs_v18.py` — dialog windows
+- `main_v19.py` — entry point, main application window (current v19 module branch)
+- `core_v19.py` — business logic (the module does not use Tkinter)
+- `dialogs_v19.py` — dialog windows
 - `assets/launcher.ico` — external application icon (window and system tray)
 - `assets/themes/` — Forest-ttk-theme files (`forest-light.tcl`, `forest-day.tcl`, `forest-dark.tcl`); the full license text of the third-party theme is preserved in `assets/themes/LICENSE_Forest.txt` (Forest-ttk-theme, author [rdbende](https://github.com/rdbende), MIT license)
 - `docs/CHANGELOG.md` — full build-by-build change history

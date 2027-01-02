@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v18 — модуль ядра (core_v18.py), релиз 1.0.0-beta.5.
+LauncherPPK v19 — модуль ядра (core_v19.py), релиз 1.0.0.
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -34,6 +34,7 @@ import datetime
 import json
 import locale
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -44,14 +45,15 @@ import tkinter as tk
 import webbrowser
 import winreg
 import zlib
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.6"
-APP_RELEASE_DATE = "01.01.2027"
+APP_VERSION = "1.0.0"
+APP_BUILD = "22"
+APP_RELEASE_DATE = "02.01.2027"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"
 SUPPORT_URL = "https://boosty.to/p_p_k"
@@ -768,6 +770,13 @@ def default_config() -> Dict[str, Any]:
         "start_minimized": False,
         # Сборка 14.004: язык по умолчанию определяется по языку ОС
         "language": detect_system_language(),
+        # v19: глобальная горячая клавиша вызова лаунчера (Ctrl+Alt+Z)
+        "hotkey_enabled": True,
+        # Битовая маска WinAPI: MOD_ALT (1) | MOD_CONTROL (2) = 3
+        "hotkey_modifiers": 3,
+        # Виртуальный код клавиши Z (0x5A = 90)
+        "hotkey_vk": 90,
+        "hotkey_label": "Ctrl+Alt+Z",
     }
 
 
@@ -935,6 +944,34 @@ def _normalize_config_data(data: Dict[str, Any]) -> Dict[str, Any]:
         language = detect_system_language()
     language = language.strip()
 
+    # v19: глобальная горячая клавиша вызова лаунчера. В старом config.json
+    # этих ключей может не быть — при невалидных значениях применяются
+    # настройки по умолчанию из default_config().
+    hotkey_enabled = bool(data.get("hotkey_enabled", True))
+    raw_modifiers = data.get("hotkey_modifiers", 3)
+    if (
+        isinstance(raw_modifiers, bool)
+        or not isinstance(raw_modifiers, int)
+        or not (0 <= raw_modifiers <= 0xFFFF)
+    ):
+        hotkey_modifiers = 3
+    else:
+        hotkey_modifiers = raw_modifiers
+    raw_vk = data.get("hotkey_vk", 90)
+    if (
+        isinstance(raw_vk, bool)
+        or not isinstance(raw_vk, int)
+        or not (0x01 <= raw_vk <= 0xFE)
+    ):
+        hotkey_vk = 90
+    else:
+        hotkey_vk = raw_vk
+    hotkey_label = data.get("hotkey_label", "Ctrl+Alt+Z")
+    if not isinstance(hotkey_label, str) or not hotkey_label.strip():
+        hotkey_label = "Ctrl+Alt+Z"
+    else:
+        hotkey_label = hotkey_label.strip()
+
     raw_slots = data.get("slots", [])
     if not isinstance(raw_slots, list):
         raw_slots = []
@@ -969,6 +1006,10 @@ def _normalize_config_data(data: Dict[str, Any]) -> Dict[str, Any]:
         "start_with_windows": start_with_windows,
         "start_minimized": start_minimized,
         "language": language,
+        "hotkey_enabled": hotkey_enabled,
+        "hotkey_modifiers": hotkey_modifiers,
+        "hotkey_vk": hotkey_vk,
+        "hotkey_label": hotkey_label,
     }
 
 
@@ -999,6 +1040,23 @@ def save_config(cfg: Dict[str, Any], path: Optional[str] = None) -> None:
         "language": cfg.get("language", DEFAULT_LANGUAGE)
         if isinstance(cfg.get("language"), str) and cfg.get("language").strip()
         else DEFAULT_LANGUAGE,
+        # v19: глобальная горячая клавиша (значения по умолчанию —
+        # как в default_config(): True, 3, 90, "Ctrl+Alt+Z")
+        "hotkey_enabled": bool(cfg.get("hotkey_enabled", True)),
+        "hotkey_modifiers": cfg.get("hotkey_modifiers", 3)
+        if isinstance(cfg.get("hotkey_modifiers"), int)
+        and not isinstance(cfg.get("hotkey_modifiers"), bool)
+        and 0 <= cfg.get("hotkey_modifiers") <= 0xFFFF
+        else 3,
+        "hotkey_vk": cfg.get("hotkey_vk", 90)
+        if isinstance(cfg.get("hotkey_vk"), int)
+        and not isinstance(cfg.get("hotkey_vk"), bool)
+        and 0x01 <= cfg.get("hotkey_vk") <= 0xFE
+        else 90,
+        "hotkey_label": cfg.get("hotkey_label", "Ctrl+Alt+Z")
+        if isinstance(cfg.get("hotkey_label"), str)
+        and cfg.get("hotkey_label").strip()
+        else "Ctrl+Alt+Z",
     }
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -1350,6 +1408,657 @@ def validate_launch_args(args: str) -> Tuple[bool, str]:
     return True, ""
 
 
+# Сборка 21: кэш целей ярлыков .lnk (ключ: (путь, mtime файла)).
+_LNK_TARGET_CACHE: Dict[Tuple[str, float], str] = {}
+
+# Расширения целевых файлов ярлыка, распознаваемых при извлечении цели.
+_LNK_TARGET_EXTS = (".exe", ".bat", ".cmd")
+
+
+def _extract_target_from_lnk(lnk_path: str) -> str:
+    """
+    Сборка 21: читает бинарное содержимое ярлыка .lnk и извлекает из
+    ASCII / UTF-16LE строк путь к целевому файлу .exe / .bat / .cmd.
+    В приоритете полный путь с буквой диска или UNC-путь, иначе имя файла.
+    Результат кэшируется по (путь, mtime). Возвращает os.path.basename(...)
+    в нижнем регистре ('' — если цель не распознана).
+    """
+    cache_key = None
+    try:
+        mtime = os.stat(lnk_path).st_mtime
+        cache_key = (lnk_path, mtime)
+        if cache_key in _LNK_TARGET_CACHE:
+            return _LNK_TARGET_CACHE[cache_key]
+    except OSError:
+        cache_key = None
+    result = ""
+    try:
+        with open(lnk_path, "rb") as fh:
+            data = fh.read()
+        candidates = set()
+        # ASCII-строки (печатные символы подряд).
+        for match in re.findall(rb"[\x20-\x7e]{4,}", data):
+            candidates.add(match.decode("ascii", "ignore"))
+        # UTF-16LE-строки (печатный символ + нулевой байт подряд).
+        for match in re.findall(rb"(?:[\x20-\x7e]\x00){4,}", data):
+            candidates.add(match.decode("utf-16-le", "ignore"))
+        # Сборка 22: приоритет .bat / .cmd над .exe — путь к значку
+        # в ярлыке не должен перебивать .bat-скрипт.
+        full_script = ""
+        full_exe = ""
+        fallback_script = ""
+        fallback_exe = ""
+        for text in candidates:
+            name = text.strip().strip('"').strip("'")
+            if "\\" not in name and "/" not in name:
+                # Одиночные имена без каталога — только резервный вариант.
+                base = name.lower()
+                if base.endswith(_LNK_TARGET_EXTS):
+                    if base.endswith((".bat", ".cmd")):
+                        fallback_script = fallback_script or base
+                    else:
+                        fallback_exe = fallback_exe or base
+                continue
+            base = os.path.basename(name.replace("/", "\\")).lower()
+            if not base.endswith(_LNK_TARGET_EXTS):
+                continue
+            is_script = base.endswith((".bat", ".cmd"))
+            # Приоритет: полный путь с буквой диска или UNC-путь.
+            if (
+                re.match(r"^[A-Za-z]:\\", name)
+                or name.startswith("\\\\")
+                or name.startswith("//")
+            ):
+                if is_script:
+                    full_script = full_script or base
+                else:
+                    full_exe = full_exe or base
+                continue
+            if is_script:
+                fallback_script = fallback_script or base
+            else:
+                fallback_exe = fallback_exe or base
+        result = full_script or full_exe or fallback_script or fallback_exe
+    except OSError:
+        result = ""
+    if cache_key is not None:
+        _LNK_TARGET_CACHE[cache_key] = result
+    return result
+
+
+def _extract_exe_from_lnk(lnk_path: str) -> str:
+    """
+    Сборка 20 (обёртка для обратной совместимости): возвращает имя цели
+    ярлыка .lnk в нижнем регистре, если оно оканчивается на '.exe',
+    иначе ''. Основная логика извлечения — в _extract_target_from_lnk().
+    """
+    target = _extract_target_from_lnk(lnk_path)
+    if target.endswith(".exe"):
+        return target
+    return ""
+
+
+def resolve_slot_process_names(slot: Dict[str, Any]) -> Set[str]:
+    """
+    Сборка 20: возвращает множество имён процессов (в нижнем регистре),
+    соответствующих слоту кнопки, независимо от способа запуска
+    (через LauncherPPK или вручную пользователем — Ctrl+Alt+Del, ярлык и т.д.).
+
+    Для kind == KIND_FILE извлекает имя .exe из целевого пути напрямую
+    либо из ярлыка .lnk; системные оболочки (explorer.exe, cmd.exe и др.)
+    исключаются, чтобы их окна не считались окнами назначенной программы.
+
+    Для kind == KIND_SERVICE сопоставляет имя процесса только с теми службами,
+    у которых есть собственный .exe; для .msc/.cpl/cmd/search/startup/desk
+    возвращает пустое множество — иначе один процесс mmc.exe или explorer.exe
+    подсвечивал бы сразу все оснастки.
+    """
+    kind = slot.get("kind", KIND_EMPTY)
+    if kind == KIND_FILE:
+        target = str(slot.get("target", "")).strip()
+        target = target.strip('"').strip("'")
+        target = os.path.expandvars(target)
+        if not target:
+            return set()
+        target_lower = target.lower()
+        exe = ""
+        if target_lower.endswith(".exe"):
+            exe = os.path.basename(target).lower()
+        elif target_lower.endswith(".lnk"):
+            exe = _extract_exe_from_lnk(target)
+        if not exe or exe in (
+            "explorer.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+            "conhost.exe", "rundll32.exe", "msiexec.exe", "launcherppk.exe",
+        ):
+            return set()
+        return {exe}
+    if kind == KIND_SERVICE:
+        sid = str(slot.get("service_id", ""))
+        svc = SERVICES_BY_ID.get(sid)
+        if not svc:
+            return set()
+        # Службы с собственным исполняемым файлом; остальные (.msc / .cpl /
+        # cmd / search / startup / desk) обрабатываются через заголовки окон
+        # в _focus_existing_service_window, здесь намеренно исключены.
+        exe_services = (
+            "taskmgr", "msinfo", "regedit", "msconfig", "cleanmgr",
+            "rstrui", "netplwiz", "winver", "resmon",
+        )
+        if sid not in exe_services:
+            return set()
+        if sid == "resmon":
+            # Монитор ресурсов мог быть открыт из сводки производительности.
+            return {"resmon.exe", "perfmon.exe"}
+        return {os.path.basename(str(svc.get("cmd", ""))).lower()}
+    return set()
+
+
+def resolve_slot_script_tokens(slot: Dict[str, Any]) -> Set[str]:
+    """
+    Сборка 21: возвращает множество текстовых токенов скрипта для слота
+    кнопки, если он назначен на пакетный файл (.bat / .cmd) или на ярлык
+    .lnk с такой целью. Токены нужны для сопоставления с заголовками
+    открытых консольных окон (get_running_script_tokens /
+    _find_script_console_window).
+
+    Для kind == KIND_FILE очищает target от кавычек и раскрывает переменные
+    среды (os.path.expandvars); если цель — ярлык .lnk, берёт имя цели
+    через _extract_target_from_lnk(), иначе os.path.basename(target).
+    Если итоговое имя оканчивается на .bat или .cmd, возвращает
+    {stem, base_name} (например, {"start-monitor", "start-monitor.bat"}),
+    иначе пустое множество.
+    """
+    kind = slot.get("kind", KIND_EMPTY)
+    if kind != KIND_FILE:
+        return set()
+    target = str(slot.get("target", "")).strip()
+    target = target.strip('"').strip("'")
+    target = os.path.expandvars(target)
+    if not target:
+        return set()
+    target_lower = target.lower()
+    if target_lower.endswith(".lnk"):
+        base_name = _extract_target_from_lnk(target)
+    else:
+        base_name = os.path.basename(target).lower()
+    if not base_name.endswith((".bat", ".cmd")):
+        return set()
+    stem = os.path.splitext(base_name)[0].strip().lower()
+    if len(stem) >= 2:
+        return {stem, base_name}
+    return set()
+
+
+# Сборка 21: процессы-хосты консольных окон Windows 10/11 (cmd, conhost,
+# Windows Terminal, PowerShell / pwsh) — по ним распознаются окна скриптов.
+_CONSOLE_HOST_PROCS = (
+    "cmd.exe", "conhost.exe", "windowsterminal.exe",
+    "powershell.exe", "pwsh.exe",
+)
+# Классы консольных окон: классический ConsoleWindowClass и хост Windows Terminal.
+_CONSOLE_WINDOW_CLASSES = (
+    "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS",
+)
+
+
+def _collect_console_window_info(
+    hwnd: int, user32, kernel32, wintypes_mod
+) -> Tuple[str, str]:
+    """
+    Сборка 21: возвращает (proc_name, class_name) окна верхнего уровня.
+    proc_name — имя процесса через OpenProcess +
+    QueryFullProcessImageNameW (PROCESS_QUERY_LIMITED_INFORMATION 0x1000),
+    class_name — класс окна через GetClassNameW. При ошибке поля пустые.
+    """
+    proc_name = ""
+    class_name = ""
+    try:
+        pid = wintypes_mod.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            handle = kernel32.OpenProcess(0x1000, False, pid.value)
+            if handle:
+                try:
+                    path_buf = ctypes.create_unicode_buffer(260)
+                    path_size = wintypes_mod.DWORD(260)
+                    if kernel32.QueryFullProcessImageNameW(
+                        handle, 0, path_buf, ctypes.byref(path_size)
+                    ):
+                        proc_name = os.path.basename(path_buf.value).lower()
+                finally:
+                    kernel32.CloseHandle(handle)
+        class_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_buf, 256)
+        class_name = class_buf.value
+    except Exception:
+        pass
+    return proc_name, class_name
+
+
+def _enum_visible_top_level_windows() -> List[Tuple[int, str]]:
+    """
+    Сборка 22: обход видимых окон верхнего уровня Windows, ограниченный
+    только консольными окнами (процесс из _CONSOLE_HOST_PROCS либо класс
+    ConsoleWindowClass / CASCADIA_HOSTING_WINDOW_CLASS). Фильтры:
+    IsWindowVisible, отсутствие окна-владельца (GW_OWNER = 4),
+    GetWindowTextLengthW > 0, pid != os.getpid() (исключаются собственные
+    окна LauncherPPK). Возвращает список пар (hwnd, title_lower).
+
+    На других ОС или при ошибке возвращается пустой список.
+    """
+    if os.name != "nt":
+        return []
+    results: List[Tuple[int, str]] = []
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        own_pid = os.getpid()
+        enum_proc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def _enum_proc(hwnd: int, lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                if user32.GetWindow(hwnd, 4):
+                    return True
+                if user32.GetWindowTextLengthW(hwnd) == 0:
+                    return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == own_pid:
+                    return True  # Пропускаем окна собственного процесса.
+                proc_name, class_name = _collect_console_window_info(
+                    hwnd, user32, kernel32, wintypes
+                )
+                if not (
+                    proc_name in _CONSOLE_HOST_PROCS
+                    or class_name in _CONSOLE_WINDOW_CLASSES
+                ):
+                    return True
+                title_buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, title_buf, 512)
+                title = title_buf.value.strip().lower()
+                if title:
+                    results.append((hwnd, title))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+    except Exception:
+        return []
+    return results
+
+
+def get_running_script_tokens() -> Set[str]:
+    """
+    Сборка 22: собирает заголовки (в нижнем регистре) всех видимых открытых
+    консольных окон Windows верхнего уровня. Окно считается консольным, если
+    принадлежит процессу из _CONSOLE_HOST_PROCS или имеет класс
+    ConsoleWindowClass / CASCADIA_HOSTING_WINDOW_CLASS (детерминированная
+    проверка без эвристик по названиям слотов). На других ОС или при ошибке
+    возвращает пустое множество.
+    """
+    return {title for _hwnd, title in _enum_visible_top_level_windows()}
+
+
+def is_script_window_running(tokens: Set[str], console_titles: List[str]) -> bool:
+    """
+    Сборка 22: детерминированная проверка — возвращает True, если хотя бы
+    один токен скрипта (stem / base_name файла .bat / .cmd из
+    resolve_slot_script_tokens) встречается в заголовке одного из активных
+    консольных окон (см. get_running_script_tokens). Эвристики по словам
+    названия слота кнопки удалены.
+    """
+    if not tokens or not console_titles:
+        return False
+    for title in console_titles:
+        title_lower = title.lower()
+        if any(token in title_lower for token in tokens):
+            return True
+    return False
+
+
+def _find_script_console_window(tokens: Set[str]) -> int:
+    """
+    Сборка 22: ищет видимое консольное окно верхнего уровня (процесс из
+    _CONSOLE_HOST_PROCS либо класс ConsoleWindowClass /
+    CASCADIA_HOSTING_WINDOW_CLASS), заголовок которого содержит один из
+    токенов скрипта (stem / base_name файла .bat / .cmd). Возвращает
+    HWND найденного окна либо 0. Эвристики по словам названия слота
+    кнопки удалены.
+    """
+    if os.name != "nt" or not tokens:
+        return 0
+    found_hwnd = 0
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        enum_proc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def _enum_proc(hwnd: int, lparam: int) -> bool:
+            nonlocal found_hwnd
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                if user32.GetWindow(hwnd, 4):
+                    return True
+                if user32.GetWindowTextLengthW(hwnd) == 0:
+                    return True
+                proc_name, class_name = _collect_console_window_info(
+                    hwnd, user32, kernel32, wintypes
+                )
+                is_console = (
+                    proc_name in _CONSOLE_HOST_PROCS
+                    or class_name in _CONSOLE_WINDOW_CLASSES
+                )
+                if not is_console:
+                    return True
+                title_buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, title_buf, 512)
+                title = title_buf.value.strip().lower()
+                if not title:
+                    return True
+                if any(tok in title for tok in tokens):
+                    found_hwnd = hwnd
+                    return False  # Останавливаем обход — окно найдено.
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+    except Exception:
+        return 0
+    return found_hwnd
+
+
+# Служебные .msc snap-in: окна рисует mmc.exe, различаем по заголовку.
+_SERVICE_MSC_KEYWORDS = {
+    "devmgmt": ("диспетчер устройств", "device manager"),
+    "services": ("службы", "services"),
+    "diskmgmt": ("управление дисками", "disk management"),
+    "eventvwr": ("просмотр событий", "event viewer"),
+    "taskschd": ("планировщик заданий", "task scheduler"),
+    "firewall": ("брандмауэр", "firewall"),
+}
+# Апплеты control: окно принадлежит explorer.exe / control.exe,
+# различаем только по заголовку окна.
+_SERVICE_CPL_KEYWORDS = {
+    "control": ("панель управления", "панели управления", "control panel"),
+    "ncpa": ("сетевые подключения", "network connections"),
+    "appwiz": ("программы и компоненты", "programs and features"),
+    "powercfg": ("электропитание", "power options"),
+    "mmsys": ("звук", "sound"),
+    "sysdm": ("свойства системы", "system properties"),
+}
+# Службы с собственным исполняемым файлом.
+_SERVICE_EXE_IDS = (
+    "taskmgr", "msinfo", "regedit", "msconfig", "cleanmgr",
+    "rstrui", "netplwiz", "winver", "resmon",
+)
+
+
+def get_running_process_names() -> Set[str]:
+    """
+    Сборка 20: собирает множество имён всех запущенных процессов Windows
+    (в нижнем регистре) через WinAPI CreateToolhelp32Snapshot /
+    Process32FirstW / Process32NextW. На других ОС или при ошибке
+    возвращает пустое множество.
+    """
+    if os.name != "nt":
+        return set()
+    try:
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        # TH32CS_SNAPPROCESS = 0x00000002, снимок всех процессов системы.
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snapshot or snapshot == -1:
+            return set()
+        names: Set[str] = set()
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+                while True:
+                    name = entry.szExeFile.strip().lower()
+                    if name:
+                        names.add(name)
+                    if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                        break
+        finally:
+            kernel32.CloseHandle(snapshot)
+        return names
+    except Exception:
+        return set()
+
+
+def get_running_service_ids(running_procs: Optional[Set[str]] = None) -> Set[str]:
+    """
+    Сборка 20: собирает множество service_id встроенных системных служб,
+    которые считаются запущенными. Для exe-служб сопоставляет имена процессов,
+    для .msc-служб — процесс mmc.exe + ключевые слова в заголовке окна,
+    для .cpl-апплетов, cmd, автозагрузки и параметров экрана — заголовки окон
+    верхнего уровня. При необходимости снимок процессов берётся через
+    get_running_process_names(). Возвращает Set[str] активных service_id.
+    """
+    if running_procs is None:
+        running_procs = get_running_process_names()
+    active: Set[str] = set()
+
+    # Exe-службы: сопоставление по имени процесса.
+    for sid in _SERVICE_EXE_IDS:
+        if sid == "resmon":
+            # Монитор ресурсов мог быть открыт из сводки производительности.
+            if running_procs & {"resmon.exe", "perfmon.exe"}:
+                active.add("resmon")
+        else:
+            svc = SERVICES_BY_ID.get(sid)
+            if not svc:
+                continue
+            if os.path.basename(str(svc.get("cmd", ""))).lower() in running_procs:
+                active.add(sid)
+
+    # Командная строка: отдельный признак по процессу cmd.exe.
+    if "cmd.exe" in running_procs:
+        active.add("cmd")
+
+    # Оконные службы (.msc / .cpl / startup / desk) — по заголовкам окон.
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+
+            enum_proc_type = ctypes.WINFUNCTYPE(
+                ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
+            )
+
+            def _enum_proc(hwnd: int, lparam: int) -> bool:
+                try:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                    if user32.GetWindow(hwnd, 4):
+                        return True
+                    if user32.GetWindowTextLengthW(hwnd) == 0:
+                        return True
+                    pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    proc_name = ""
+                    title = ""
+                    if pid.value:
+                        # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) — доступный
+                        # без повышения прав доступ к процессам от админа.
+                        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+                        if handle:
+                            try:
+                                path_buf = ctypes.create_unicode_buffer(260)
+                                path_size = wintypes.DWORD(260)
+                                if kernel32.QueryFullProcessImageNameW(
+                                    handle, 0, path_buf, ctypes.byref(path_size)
+                                ):
+                                    proc_name = os.path.basename(
+                                        path_buf.value
+                                    ).lower()
+                            finally:
+                                kernel32.CloseHandle(handle)
+                        title_buf = ctypes.create_unicode_buffer(512)
+                        user32.GetWindowTextW(hwnd, title_buf, 512)
+                        title = title_buf.value
+                    title_lower = title.lower()
+                    for sid, keywords in _SERVICE_MSC_KEYWORDS.items():
+                        if (
+                            proc_name == "mmc.exe"
+                            and any(k in title_lower for k in keywords)
+                        ):
+                            active.add(sid)
+                    for sid, keywords in _SERVICE_CPL_KEYWORDS.items():
+                        if any(k in title_lower for k in keywords):
+                            active.add(sid)
+                    if proc_name == "explorer.exe" and any(
+                        k in title_lower for k in ("автозагрузка", "startup")
+                    ):
+                        active.add("startup")
+                    if proc_name in (
+                        "applicationframehost.exe",
+                        "systemsettings.exe",
+                    ) and any(
+                        k in title_lower
+                        for k in ("дисплей", "экран", "display",
+                                  "параметры", "settings")
+                    ):
+                        active.add("desk")
+                except Exception:
+                    pass
+                return True
+
+            user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+        except Exception:
+            pass
+    return active
+
+
+def _focus_existing_app_window(
+    exe_names: Set[str],
+    target_path: str = "",
+    script_tokens: Optional[Set[str]] = None,
+) -> bool:
+    """
+    Сборка 20: по аналогии с _focus_existing_service_window ищет уже открытое
+    окно приложения для kind == KIND_FILE и выводит его на передний план
+    вместо создания дубликата. Перебирает видимые окна верхнего уровня без
+    владельца, определяет полный путь процесса через OpenProcess +
+    QueryFullProcessImageNameW и сопоставляет его с exe_names. Если target_path
+    указывает на существующий .exe, сначала предпочитает точное совпадение
+    полного пути, при его отсутствии фоллбэчит на совпадение по имени
+    процесса. Сборка 21: если окно процесса не найдено и переданы токены
+    скрипта (script_tokens), ищет открытое консольное окно по заголовку.
+    Сборка 22: эвристики по словам названия слота кнопки удалены — поиск
+    окна скрипта ведётся только по токенам stem / base_name файла .bat / .cmd.
+    Возвращает True, если окно найдено и выведено на передний план.
+    """
+    if os.name != "nt" or not exe_names:
+        return False
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        # Канонический путь целевого .exe для точного сопоставления.
+        exact_norm = ""
+        if target_path.lower().endswith(".exe") and os.path.isfile(target_path):
+            exact_norm = os.path.normcase(os.path.abspath(target_path))
+
+        # Собираем (hwnd, полный путь процесса) по видимым окнам верхнего уровня.
+        windows: List[Tuple[int, str]] = []
+        enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_proc(hwnd: int, lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                if user32.GetWindow(hwnd, 4):
+                    return True
+                if user32.GetWindowTextLengthW(hwnd) == 0:
+                    return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                full_path = ""
+                if pid.value:
+                    # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) — доступный без
+                    # повышения прав доступ к процессам, запущенным от админа.
+                    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+                    if handle:
+                        try:
+                            path_buf = ctypes.create_unicode_buffer(260)
+                            path_size = wintypes.DWORD(260)
+                            if kernel32.QueryFullProcessImageNameW(
+                                handle, 0, path_buf, ctypes.byref(path_size)
+                            ):
+                                full_path = path_buf.value
+                        finally:
+                            kernel32.CloseHandle(handle)
+                windows.append((hwnd, full_path))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+
+        # Первый проход: точное совпадение полного пути (если задано).
+        if exact_norm:
+            for hwnd, full_path in windows:
+                if not full_path:
+                    continue
+                if os.path.basename(full_path).lower() not in exe_names:
+                    continue
+                if os.path.normcase(os.path.abspath(full_path)) == exact_norm:
+                    if _toggle_or_bring_window(hwnd):
+                        return True
+        # Фоллбэк: совпадение по имени процесса из exe_names.
+        for hwnd, full_path in windows:
+            if not full_path:
+                continue
+            if os.path.basename(full_path).lower() in exe_names:
+                if _toggle_or_bring_window(hwnd):
+                    return True
+        # Сборка 21: скрипты .bat / .cmd рисуют окно в консоли — если окно
+        # процесса не найдено, ищем консольное окно по токенам скрипта.
+        if script_tokens:
+            script_hwnd = _find_script_console_window(script_tokens)
+            if script_hwnd and _toggle_or_bring_window(script_hwnd):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _bring_window_to_front(hwnd: int) -> bool:
     """
     Сборка 17: выводит окно на передний план строго средствами WinAPI.
@@ -1386,6 +2095,147 @@ def _bring_window_to_front(hwnd: int) -> bool:
         return False
 
 
+# Сборка 20: HWND окна, выведенного на передний план последним кликом по
+# плитке LauncherPPK. Повторный клик по тому же окну сворачивает его
+# (переключение «окно ↔ LauncherPPK» вместо простого поднятия окна).
+_LAST_FOCUSED_HWND: int = 0
+
+# Системные оверлеи Windows 10/11 — пропускаются при обходе Z-порядка,
+# чтобы не принимать их за «чужое окно под LauncherPPK».
+_WINDOW_OVERLAY_PROCS = (
+    "textinputhost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "lockapp.exe",
+)
+
+
+def _is_window_topmost_behind_launcher(hwnd: int) -> bool:
+    """
+    Сборка 20: определяет, находится ли целевое окно сразу под LauncherPPK —
+    то есть является первым чужим видимым окном верхнего уровня в Z-порядке
+    (окно было активным прямо перед кликом по плитке LauncherPPK).
+
+    Дополнительно учитывает окно, выведенное на передний план последним
+    (_LAST_FOCUSED_HWND), и пропускает скрытые cloaked UWP-окна и системные
+    оверлеи Windows 10/11 при обходе Z-порядка.
+
+    Возвращает True, если окно сворачивать; False — если окно свёрнуто
+    (его надо развернуть), само активное (foreground) или под ним находится
+    другое чужое окно.
+    """
+    if not hwnd:
+        return False
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        # Окно свёрнуто — его надо развернуть, а не сворачивать.
+        if user32.IsIconic(hwnd):
+            return False
+        if hwnd == _LAST_FOCUSED_HWND or user32.GetForegroundWindow() == hwnd:
+            return True
+        # Обход Z-порядка сверху вниз (GW_HWNDNEXT = 2).
+        cur = user32.GetTopWindow(None)
+        while cur:
+            try:
+                # WS_EX_TOOLWINDOW (0x80) — всплывающие системные панели,
+                # тулбары и плавающие виджеты — пропускаем их.
+                ex_style = user32.GetWindowLongW(cur, -20)  # GWL_EXSTYLE
+                if ex_style & 0x00000080:
+                    cur = user32.GetWindow(cur, 2)
+                    continue
+                # Окна с пустыми/нулевыми размерами — невидимые технические
+                # окна, которые не должны мешать определению верхнего
+                # видимого окна пользователя.
+                rect = wintypes.RECT()
+                if user32.GetWindowRect(cur, ctypes.byref(rect)):
+                    if (
+                        rect.right - rect.left <= 0
+                        or rect.bottom - rect.top <= 0
+                    ):
+                        cur = user32.GetWindow(cur, 2)
+                        continue
+                # Пропускаем невидимые окна, окна с владельцем (GW_OWNER = 4),
+                # окна без заголовка и окна собственного процесса (сам
+                # LauncherPPK получил фокус в момент клика по плитке).
+                if (
+                    user32.IsWindowVisible(cur)
+                    and not user32.GetWindow(cur, 4)
+                    and user32.GetWindowTextLengthW(cur) > 0
+                ):
+                    # DWMWA_CLOAKED = 14: скрытое системное UWP-окно
+                    # Windows 10/11 — пропускаем его.
+                    cloaked = wintypes.DWORD(0)
+                    try:
+                        ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                            cur, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+                        )
+                    except Exception:
+                        cloaked.value = 0
+                    if cloaked.value == 0:
+                        pid = wintypes.DWORD(0)
+                        user32.GetWindowThreadProcessId(cur, ctypes.byref(pid))
+                        if pid.value != os.getpid():
+                            # Пропускаем системные оверлеи по имени процесса.
+                            proc_name = ""
+                            # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) —
+                            # доступный без повышения прав к процессам,
+                            # запущенным от админа.
+                            handle = kernel32.OpenProcess(0x1000, False, pid.value)
+                            if handle:
+                                try:
+                                    path_buf = ctypes.create_unicode_buffer(260)
+                                    path_size = wintypes.DWORD(260)
+                                    if kernel32.QueryFullProcessImageNameW(
+                                        handle, 0, path_buf, ctypes.byref(path_size)
+                                    ):
+                                        proc_name = os.path.basename(
+                                            path_buf.value
+                                        ).lower()
+                                finally:
+                                    kernel32.CloseHandle(handle)
+                            if proc_name not in _WINDOW_OVERLAY_PROCS:
+                                # Первое чужое видимое окно верхнего уровня.
+                                return cur == hwnd
+            except Exception:
+                pass
+            cur = user32.GetWindow(cur, 2)  # GW_HWNDNEXT
+        return False
+    except Exception:
+        return False
+
+
+def _toggle_or_bring_window(hwnd: int) -> bool:
+    """
+    Сборка 20: клик по плитке с уже запущенным процессом.
+
+    Если целевое окно находится сразу под LauncherPPK (первое чужое окно
+    в Z-порядке) или было выведено на передний план последним кликом
+    (_LAST_FOCUSED_HWND) — сворачивает его (SW_MINIMIZE = 6 + WM_SYSCOMMAND /
+    SC_MINIMIZE), чтобы пользователь вернулся к LauncherPPK. Иначе выводит
+    окно на передний план через _bring_window_to_front() и запоминает его.
+    Возвращает True при успехе обоих сценариев.
+    """
+    global _LAST_FOCUSED_HWND
+    if not hwnd:
+        return False
+    if _is_window_topmost_behind_launcher(hwnd):
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        # Системная команда сворачивания: надёжнее при ограничениях UIPI,
+        # работает даже для окон с повышенными правами UAC (обрабатывается
+        # потоком, владеющим окном). WM_SYSCOMMAND = 0x0112, SC_MINIMIZE = 0xF020.
+        user32.PostMessageW(hwnd, 0x0112, 0xF020, 0)
+        _LAST_FOCUSED_HWND = 0
+        return True
+    ok = _bring_window_to_front(hwnd)
+    if ok:
+        _LAST_FOCUSED_HWND = hwnd
+    return ok
+
+
 def _focus_existing_service_window(service_id: str, target: str) -> bool:
     """
     Сборка 17: ищет уже открытое окно встроенной системной службы и выводит
@@ -1411,29 +2261,9 @@ def _focus_existing_service_window(service_id: str, target: str) -> bool:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
 
-        # Служебные .msc snap-in: окна рисует mmc.exe, различаем по заголовку.
-        msc_keywords = {
-            "devmgmt": ("диспетчер устройств", "device manager"),
-            "services": ("службы", "services"),
-            "diskmgmt": ("управление дисками", "disk management"),
-            "eventvwr": ("просмотр событий", "event viewer"),
-            "taskschd": ("планировщик заданий", "task scheduler"),
-            "firewall": ("брандмауэр", "firewall"),
-        }
-        # Апплеты control: окно принадлежит explorer.exe / control.exe,
-        # различаем только по заголовку окна.
-        cpl_keywords = {
-            "control": ("панель управления", "control panel"),
-            "ncpa": ("сетевые подключения", "network connections"),
-            "appwiz": ("программы и компоненты", "programs and features"),
-            "powercfg": ("электропитание", "power options"),
-            "mmsys": ("звук", "sound"),
-            "sysdm": ("свойства системы", "system properties"),
-        }
-        exe_services = (
-            "taskmgr", "msinfo", "regedit", "msconfig", "cleanmgr",
-            "rstrui", "netplwiz", "winver", "resmon",
-        )
+        # Словари сопоставления вынесены на уровень модуля и общие с
+        # get_running_service_ids: _SERVICE_MSC_KEYWORDS,
+        # _SERVICE_CPL_KEYWORDS, _SERVICE_EXE_IDS.
         # Собираем (hwnd, proc_name, title) по всем видимым окнам верхнего уровня.
         windows: List[Tuple[int, str, str]] = []
         enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
@@ -1481,24 +2311,24 @@ def _focus_existing_service_window(service_id: str, target: str) -> bool:
         target_base = os.path.basename(target).lower()
         for hwnd, proc_name, title in windows:
             title_lower = title.lower()
-            if service_id in exe_services:
+            if service_id in _SERVICE_EXE_IDS:
                 if service_id == "resmon":
                     # Монитор ресурсов мог быть открыт из сводки производительности.
                     matched = proc_name in ("resmon.exe", "perfmon.exe")
                 else:
                     matched = bool(proc_name) and proc_name == target_base
-            elif service_id in msc_keywords:
-                keywords = msc_keywords[service_id]
+            elif service_id in _SERVICE_MSC_KEYWORDS:
+                keywords = _SERVICE_MSC_KEYWORDS[service_id]
                 matched = (
                     proc_name == "mmc.exe"
                     and any(key in title_lower for key in keywords)
                 )
-            elif service_id in cpl_keywords:
-                keywords = cpl_keywords[service_id]
+            elif service_id in _SERVICE_CPL_KEYWORDS:
+                keywords = _SERVICE_CPL_KEYWORDS[service_id]
                 matched = any(key in title_lower for key in keywords)
             else:
                 matched = False
-            if matched and _bring_window_to_front(hwnd):
+            if matched and _toggle_or_bring_window(hwnd):
                 return True
         return False
     except Exception:
@@ -1552,6 +2382,26 @@ def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
             return False, "Не указан путь к программе или файлу."
         args = str(slot.get("args", "")).strip()
         run_admin = bool(slot.get("admin", False))
+        # Сборка 20: при обычном открытии программы (без спец-аргументов)
+        # сначала ищем уже запущенный её процесс — независимо от способа
+        # запуска (через LauncherPPK или вручную пользователем) — и выводим
+        # окно на передний план, чтобы не плодить дубликаты.
+        if not args:
+            exe_names = resolve_slot_process_names(slot)
+            # Сборка 21: токены скриптов (.bat / .cmd) для сопоставления
+            # с заголовками открытых консольных окон.
+            script_tokens = resolve_slot_script_tokens(slot)
+            if exe_names and _focus_existing_app_window(
+                exe_names, target.strip().strip('"').strip("'"),
+                script_tokens=script_tokens,
+            ):
+                return True, ""
+            # Сборка 21: для скриптов .bat / .cmd имя процесса окна — cmd.exe
+            # / conhost.exe, поэтому дубликат ищется по заголовку консоли.
+            if script_tokens:
+                script_hwnd = _find_script_console_window(script_tokens)
+                if script_hwnd and _toggle_or_bring_window(script_hwnd):
+                    return True, ""
         return _execute_command(target, args, run_admin)
 
     return False, "Неподдерживаемый тип назначения."
@@ -2742,8 +3592,8 @@ AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def _get_main_script_path() -> str:
-    """Возвращает путь к main_v18.py, расположенному рядом с core_v18.py."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v18.py")
+    """Возвращает путь к main_v19.py, расположенному рядом с core_v19.py."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_v19.py")
 
 
 def build_autostart_command(minimized: bool = False) -> str:
@@ -3054,6 +3904,297 @@ def _load_tray_icon() -> Optional[int]:
         return int(_user32.LoadIconW(None, IDI_APPLICATION))
     except Exception:
         return None
+
+
+# ============================================================================
+# v19: Глобальная горячая клавиша (Global Hotkey) на чистом ctypes/WinAPI
+# ============================================================================
+
+# Сообщение WinAPI о нажатии зарегистрированной горячей клавиши
+WM_HOTKEY = 0x0312
+
+# Модификаторы RegisterHotKey (битовая маска)
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+
+# Идентификаторы регистрации: тестовый (для проверки занятости) и рабочий
+HOTKEY_TEST_ID = 0xBFFE
+HOTKEY_LISTENER_ID = 0xBFFF
+
+# Виртуальные коды клавиш, запрещённые для роли «основной» клавиши хоткея
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_ESCAPE = 0x1B
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+
+# Отображаемые названия клавиш по виртуальному коду (VK) — не зависят
+# от текущей раскладки клавиатуры.
+_VK_NAMES: Dict[int, str] = {}
+for _i in range(26):  # A-Z (0x41-0x5A)
+    _VK_NAMES[0x41 + _i] = chr(ord("A") + _i)
+for _i in range(10):  # цифры 0-9 (0x30-0x39)
+    _VK_NAMES[0x30 + _i] = str(_i)
+for _i in range(1, 13):  # F1-F12 (0x70-0x7B)
+    _VK_NAMES[0x6F + _i] = f"F{_i}"
+for _i in range(10):  # Numpad 0-9 (0x60-0x69)
+    _VK_NAMES[0x60 + _i] = f"Numpad {_i}"
+_VK_NAMES.update({
+    0x20: "Space",
+    0x09: "Tab",
+    0x08: "Backspace",
+    0x13: "Pause",
+    0x91: "ScrollLock",
+    0x2C: "PrintScreen",
+    0x2D: "Insert",
+    0x2E: "Delete",
+    0x24: "Home",
+    0x23: "End",
+    0x21: "PageUp",
+    0x22: "PageDown",
+    0x25: "Left",
+    0x26: "Up",
+    0x27: "Right",
+    0x28: "Down",
+    0xC0: "`",
+    0xBD: "-",
+    0xBB: "=",
+    0xDB: "[",
+    0xDD: "]",
+    0xDC: "\\",
+    0xBA: ";",
+    0xDE: "'",
+    0xBC: ",",
+    0xBE: ".",
+    0xBF: "/",
+})
+
+
+def vk_to_key_name(vk: int) -> str:
+    """
+    Возвращает отображаемое название клавиши по её виртуальному коду (VK).
+
+    Имена фиксируются латиницей и не зависят от текущей раскладки
+    клавиатуры (A-Z, 0-9, F1-F12, Numpad 0-9, стрелки, спецклавиши и знаки
+    препинания). Для неизвестного кода возвращает строку вида «VK 0xXX».
+    """
+    try:
+        code = int(vk)
+    except (TypeError, ValueError):
+        return "?"
+    return _VK_NAMES.get(code, f"VK 0x{code:02X}")
+
+
+def format_hotkey(modifiers: int, vk: int) -> str:
+    """
+    Собирает строку горячего клавишного сочетания вида «Ctrl+Alt+Shift+Win+Z».
+
+    Модификаторы перечисляются в фиксированном порядке (Ctrl, Alt, Shift,
+    Win); при vk <= 0 возвращается только строка модификаторов (пустая,
+    если модификаторов нет).
+    """
+    parts: List[str] = []
+    try:
+        mods = int(modifiers)
+    except (TypeError, ValueError):
+        mods = 0
+    if mods & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mods & MOD_ALT:
+        parts.append("Alt")
+    if mods & MOD_SHIFT:
+        parts.append("Shift")
+    if mods & MOD_WIN:
+        parts.append("Win")
+    try:
+        code = int(vk)
+    except (TypeError, ValueError):
+        code = 0
+    if code > 0:
+        parts.append(vk_to_key_name(code))
+    return "+".join(parts)
+
+
+def is_valid_hotkey(modifiers: int, vk: int) -> bool:
+    """
+    Проверяет допустимость комбинации горячей клавиши.
+
+    Правила:
+    * запрещаются сами клавиши-модификаторы (VK_SHIFT / VK_CONTROL /
+      VK_MENU, диапазоны 0x10..0x12, 0xA0..0xA5, 0x5B..0x5C) и VK_ESCAPE;
+    * функциональные клавиши (F1-F12 0x70..0x7B, Pause 0x13, ScrollLock
+      0x91, PrintScreen 0x2C) разрешены как без модификаторов, так и с
+      любыми модификаторами (включая одиночный Shift);
+    * для остальных клавиш требуется хотя бы один из модификаторов
+      MOD_CONTROL, MOD_ALT или MOD_WIN — одиночное «Shift + буква/цифра»
+      ломало бы обычный ввод текста.
+    """
+    try:
+        mods = int(modifiers)
+        code = int(vk)
+    except (TypeError, ValueError):
+        return False
+    if code <= 0:
+        return False
+    # Esc и клавиши-модификаторы не могут быть основной клавишей хоткея
+    if code == VK_ESCAPE:
+        return False
+    if 0x10 <= code <= 0x12:  # Shift / Ctrl / Alt
+        return False
+    if 0xA0 <= code <= 0xA5:  # левые/правые Shift / Ctrl / Alt
+        return False
+    if 0x5B <= code <= 0x5C:  # левая/правая клавиша Win
+        return False
+    # Функциональные и сервисные клавиши — всегда допустимы
+    if (
+        0x70 <= code <= 0x7B  # F1-F12
+        or code in (0x13, 0x91, 0x2C)  # Pause / ScrollLock / PrintScreen
+    ):
+        return True
+    # Остальные клавиши требуют хотя бы один из Ctrl / Alt / Win
+    return bool(mods & (MOD_CONTROL | MOD_ALT | MOD_WIN))
+
+
+def test_hotkey_available(modifiers: int, vk: int) -> bool:
+    """
+    Проверяет, свободна ли комбинация горячей клавиши в системе.
+
+    Регистрирует временный хоткей с MOD_NOREPEAT для hwnd=None и тестовым
+    идентификатором HOTKEY_TEST_ID (0xBFFE), затем сразу снимает
+    регистрацию. Возвращает True, если комбинация свободна, и False, если
+    она занята системой или другой программой.
+    """
+    try:
+        mods = int(modifiers) | MOD_NOREPEAT
+        code = int(vk)
+        user32 = ctypes.windll.user32
+        if not user32.RegisterHotKey(None, HOTKEY_TEST_ID, mods, code):
+            return False
+        user32.UnregisterHotKey(None, HOTKEY_TEST_ID)
+        return True
+    except Exception:
+        return False
+
+
+class GlobalHotkeyListener:
+    """
+    Слушатель глобальной горячей клавиши на чистом ctypes/WinAPI (v19).
+
+    Внутри собственного daemon-потока регистрирует хоткей через
+    RegisterHotKey (hwnd=None — сообщение WM_HOTKEY приходит в очередь
+    сообщений этого же потока) и опрашивает очередь PeekMessageW. При
+    срабатывании вызывает callback через root.after(0, callback), то есть
+    безопасно из главного потока Tkinter.
+
+    При stop() / restart() регистрация корректно снимается
+    (UnregisterHotKey). Флаг last_error становится True, если регистрация
+    не удалась (комбинация занята) либо произошла ошибка очереди
+    сообщений.
+    """
+
+    def __init__(
+        self,
+        root: Any,
+        callback: Callable[[], None],
+        modifiers: int,
+        vk: int,
+        hotkey_id: int = HOTKEY_LISTENER_ID,
+    ) -> None:
+        self._root = root
+        self._callback = callback
+        self._modifiers = int(modifiers)
+        self._vk = int(vk)
+        self._hotkey_id = int(hotkey_id)
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._registered = False
+        self.last_error = False
+        self._lock = threading.Lock()
+
+    @property
+    def registered(self) -> bool:
+        """True, если хоткей в данный момент зарегистрирован в системе."""
+        return self._registered
+
+    def start(self) -> None:
+        """Запускает слушатель: фоновый daemon-поток с циклом сообщений."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return  # уже запущен — повторный старт игнорируется
+            self._stop_event.clear()
+            self.last_error = False
+            self._thread = threading.Thread(
+                target=self._run, name="GlobalHotkeyListener", daemon=True
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        """Останавливает слушатель и снимает регистрацию хоткея."""
+        with self._lock:
+            self._stop_event.set()
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._registered = False
+
+    def restart(self, modifiers: int, vk: int) -> None:
+        """Перерегистрирует хоткей с новой комбинацией: stop -> параметры -> start."""
+        self._modifiers = int(modifiers)
+        self._vk = int(vk)
+        self.stop()
+        self.start()
+
+    def _invoke_callback(self) -> None:
+        """Перенаправляет callback в главный поток Tkinter через root.after."""
+        try:
+            self._root.after(0, self._callback)
+        except Exception:
+            self.last_error = True
+
+    def _run(self) -> None:
+        """Цикл фонового потока: регистрация хоткея и опрос очереди сообщений."""
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        mods = self._modifiers | MOD_NOREPEAT
+        try:
+            if not user32.RegisterHotKey(None, self._hotkey_id, mods, self._vk):
+                # Комбинация занята другой программой или системной службой
+                self.last_error = True
+                self._registered = False
+                return
+            self._registered = True
+        except Exception:
+            self.last_error = True
+            self._registered = False
+            return
+
+        msg = wintypes.MSG()
+        try:
+            while not self._stop_event.is_set():
+                # PeekMessageW(..., PM_REMOVE=1) — вынуть сообщение из очереди
+                result = user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1)
+                if result == -1:
+                    self.last_error = True
+                    break
+                if result == 0:
+                    # Очередь пуста — короткое ожидание сигнала остановки
+                    if self._stop_event.wait(0.05):
+                        break
+                    continue
+                if msg.message == WM_HOTKEY and int(msg.wParam) == self._hotkey_id:
+                    self._invoke_callback()
+        finally:
+            try:
+                user32.UnregisterHotKey(None, self._hotkey_id)
+            except Exception:
+                pass
+            self._registered = False
 
 
 class SystemTrayIcon:
@@ -3510,6 +4651,10 @@ LOCALIZATION_HELP: List[str] = [
 LONG_TEXT_KEYS: Tuple[str, ...] = (
     "loc.restored",
     "dlg.custom_lang.message",
+    # v19: длинные строки диалога глобальной горячей клавиши
+    "hotkey.hint_rules",
+    "hotkey.status_busy",
+    "hotkey.startup_busy",
 )
 
 
@@ -3581,6 +4726,20 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "menu.about": "О программе",
             "menu.support": "Поддержать автора",
             "menu.exit": "Выход",
+            # ---- v19: глобальная горячая клавиша ----
+            "menu.hotkey": "Горячая клавиша...",
+            "hotkey.title": "Горячая клавиша вызова",
+            "hotkey.prompt": "Нажмите желаемую комбинацию клавиш:",
+            "hotkey.hint_rules": "Допустимы сочетания с Ctrl, Alt, Shift, Win или одиночные F1–F12, Pause.",
+            "hotkey.none": "Отключена",
+            "hotkey.status_free": "✓ Комбинация свободна",
+            "hotkey.status_busy": "⚠ Комбинация занята системой или другой программой",
+            "hotkey.status_invalid": "Добавьте Ctrl, Alt, Win или выберите F1–F12",
+            "hotkey.status_disabled": "Глобальный вызов по клавише будет отключён",
+            "hotkey.btn_clear": "Отключить",
+            "hotkey.btn_default": "Назначить (Ctrl+Alt+Z)",
+            "hotkey.saved": "Горячая клавиша назначена: {hotkey}",
+            "hotkey.startup_busy": "Горячая клавиша {hotkey} занята другой программой",
             # ---- Темы оформления ----
             "theme.windows": "Стандартная Windows",
             "theme.day": "День",
@@ -3814,6 +4973,20 @@ BUILTIN_LOCALIZATIONS: Dict[str, Dict[str, Any]] = {
             "menu.about": "About",
             "menu.support": "Support the author",
             "menu.exit": "Exit",
+            # ---- v19: global hotkey ----
+            "menu.hotkey": "Global Hotkey...",
+            "hotkey.title": "Global Hotkey",
+            "hotkey.prompt": "Press desired key combination:",
+            "hotkey.hint_rules": "Use combinations with Ctrl, Alt, Shift, Win or single F1–F12, Pause.",
+            "hotkey.none": "Disabled",
+            "hotkey.status_free": "✓ Shortcut is available",
+            "hotkey.status_busy": "⚠ Shortcut is already in use by system or another app",
+            "hotkey.status_invalid": "Add Ctrl, Alt, Win or choose F1–F12",
+            "hotkey.status_disabled": "Global hotkey wake-up will be disabled",
+            "hotkey.btn_clear": "Disable",
+            "hotkey.btn_default": "Set Ctrl+Alt+Z",
+            "hotkey.saved": "Global hotkey assigned: {hotkey}",
+            "hotkey.startup_busy": "Global hotkey {hotkey} is already in use",
             # ---- Themes ----
             "theme.windows": "Standard Windows",
             "theme.day": "Day",
@@ -4162,7 +5335,35 @@ class LocalizationManager:
         # Сборка 14.002: автодополнение недостающих встроенных ключей —
         # защищает интерфейс от «сырых» ключей tr() при устаревшем
         # localization.json, созданном до добавления новых ключей.
-        self._merge_missing_builtin_keys(languages)
+        added = self._merge_missing_builtin_keys(languages)
+
+        # Сборка 15.008: актуализация localization.json на диске —
+        # если были добавлены новые встроенные ключи либо в файле нет
+        # служебной памятки "_help", дописываем их в исходный объект
+        # data (значения пользователя и его собственные языки не
+        # трогаем) и атомарно сохраняем файл.
+        if added or "_help" not in data:
+            for code, builtin_block in BUILTIN_LOCALIZATIONS.items():
+                block = data.get(code)
+                if not isinstance(block, dict):
+                    continue
+                strings = block.get("strings")
+                if not isinstance(strings, dict):
+                    continue
+                for key, value in builtin_block["strings"].items():
+                    if key not in strings:
+                        strings[key] = _clamp_translation(key, value)
+            if "_help" not in data:
+                data["_help"] = LOCALIZATION_HELP
+            # Атомарная запись: временный файл + os.replace. Ошибка
+            # записи (например, диск только для чтения) запуск не ломает.
+            try:
+                tmp_path = loc_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, loc_path)
+            except OSError:
+                pass
 
         self.languages = languages
         self.language_names = names
@@ -4171,16 +5372,19 @@ class LocalizationManager:
         return None
 
     @staticmethod
-    def _merge_missing_builtin_keys(languages: Dict[str, Dict[str, str]]) -> None:
+    def _merge_missing_builtin_keys(
+        languages: Dict[str, Dict[str, str]],
+    ) -> bool:
         """
         Дополняет языковые блоки, загруженные из файла, встроенными ключами.
 
-        Для каждого языка, присутствующего в BUILTIN_LOCALIZATIONS, в его
-        словарь добавляются недостающие эталонные ключи (с обрезкой по
-        лимитам длины). Существующие значения пользователя НИКОГДА не
+        Возвращает True, если в словари ru/en был добавлен хотя бы один
+        новый ключ из BUILTIN_LOCALIZATIONS, и False, если изменений
+        не было. Существующие значения пользователя НИКОГДА не
         перезаписываются. Пользовательские языки, отсутствующие во
         встроенном словаре, не изменяются.
         """
+        added = False
         for code, builtin_block in BUILTIN_LOCALIZATIONS.items():
             strings = languages.get(code)
             if strings is None:
@@ -4188,6 +5392,8 @@ class LocalizationManager:
             for key, value in builtin_block["strings"].items():
                 if key not in strings:
                     strings[key] = _clamp_translation(key, value)
+                    added = True
+        return added
 
     def _fail(self, reason: str) -> str:
         """Фиксирует ошибку загрузки и подгружает встроенный словарь в память."""

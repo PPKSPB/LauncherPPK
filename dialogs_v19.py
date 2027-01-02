@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v18 — модуль диалоговых окон (dialogs_v18.py), релиз 1.0.0-beta.5.
+LauncherPPK v19 — модуль диалоговых окон (dialogs_v19.py), релиз 1.0.0.
 Содержит:
 - модальные диалоги с кнопкой «Отмена» строго крайней справа;
 - кастомный выпадающий список выбора действия с защитой от координат (0, 0),
@@ -25,16 +25,24 @@ LauncherPPK v18 — модуль диалоговых окон (dialogs_v18.py),
 Сборка 15.007: живой футер показывает локализованные подсказки
 (service_desc.url / service_desc.file) для пунктов «URL» и «Обзор» —
 футер заполнен на всех 27 пунктах выпадающего списка.
+v19: добавлен модальный темизированный диалог HotkeyDialog для захвата
+глобальной горячей клавиши (в стиле игровых настроек управления): крупное
+поле-рамка комбинации, мгновенный статус свободен/занят/недопустим,
+кнопки «По умолчанию» и «Отключить», приостановка и гарантированное
+возобновление активного хоткея на время проверки (on_suspend_hotkey /
+on_resume_hotkey).
 """
 
+import ctypes
 import os
 import tkinter as tk
 import webbrowser
 from tkinter import filedialog, ttk
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from core_v18 import (
+from core_v19 import (
     APP_AUTHOR,
+    APP_BUILD,
     APP_NAME,
     APP_RELEASE_DATE,
     APP_SITE,
@@ -47,22 +55,30 @@ from core_v18 import (
     KIND_URL,
     LocalizationManager,
     MAX_BUTTON_LABEL_LEN,
+    MOD_ALT,
+    MOD_CONTROL,
+    MOD_SHIFT,
+    MOD_WIN,
     SERVICES,
     SERVICES_BY_ID,
     SUPPORT_URL,
     THEMES,
     derive_file_label,
     derive_url_label,
+    format_hotkey,
     get_app_icon_path,
     get_service_description,
     get_service_name,
     is_default_service_label,
     is_slot_target_available,
+    is_valid_hotkey,
     make_file_slot,
     make_service_slot,
     make_url_slot,
     normalize_url,
+    test_hotkey_available,
     validate_launch_args,
+    vk_to_key_name,
 )
 
 # Специальные идентификаторы пунктов в выпадающем списке
@@ -1396,7 +1412,7 @@ def show_about_dialog(
     # Заголовок и крупная строка с названием и версией
     tk.Label(
         win,
-        text=f"{APP_NAME} v{APP_VERSION}",
+        text=f"{APP_NAME} v{APP_VERSION} (build {APP_BUILD})",
         font=("Segoe UI", 13, "bold"),
         fg=theme["fg"],
         bg=theme["bg"],
@@ -1522,3 +1538,464 @@ def show_about_dialog(
     win.grab_set()
     win.focus_set()
     parent.wait_window(win)
+
+
+# ============================================================================
+# v19: Модальный темизированный диалог захвата глобальной горячей клавиши
+# ============================================================================
+
+# Значения по умолчанию «Ctrl+Alt+Z» — совпадают с hotkey_modifiers /
+# hotkey_vk из core_v19.default_config() (3 = MOD_ALT | MOD_CONTROL;
+# 90 = виртуальный код клавиши «Z»).
+DEFAULT_HOTKEY_MODIFIERS = MOD_CONTROL | MOD_ALT
+DEFAULT_HOTKEY_VK = 0x5A  # клавиша «Z»
+
+# Виртуальные коды клавиш, которые могут выступать только в роли
+# модификаторов (Shift / Ctrl / Alt слева и справа, клавиши Win).
+_MODIFIER_VKS = frozenset(
+    (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C)
+)
+
+# Крупный полужирный шрифт акцентного поля захвата горячей клавиши
+FONT_CAPTURE = ("Segoe UI", 13, "bold")
+
+
+class HotkeyDialog(tk.Toplevel):
+    """
+    Модальный темизированный диалог захвата глобальной горячей клавиши (v19).
+
+    Стиль — «игровые настройки управления»: крупное акцентное поле-рамка
+    отображает текущую комбинацию (например, Ctrl+Alt+Z или «Отключена»),
+    под полем — строка мгновенного статуса:
+      * свободная комбинация — цвет успеха theme["accent"];
+      * занятая комбинация — цвет ошибки theme["fg_error"];
+      * недопустимая комбинация (только модификаторы, одиночная буква) —
+        предупреждающий цвет LABEL_WARN_FG;
+      * отключённый режим и подсказки — приглушённый theme["fg_muted"].
+
+    Перехват нажатий: на Windows event.keycode в Tkinter равен виртуальному
+    коду клавиши WinAPI (VK_*), одинаково в русской и английской раскладках.
+    Активные модификаторы определяются через GetAsyncKeyState
+    (VK_CONTROL 0x11, VK_MENU 0x12, VK_SHIFT 0x10, VK_LWIN 0x5B, VK_RWIN
+    0x5C) и дополняются битами event.state — это гарантирует точное
+    распознавание даже при нажатии Alt или Win.
+
+    Esc без модификаторов закрывает диалог как «Отмена»; нажатие самой
+    клавиши-модификатора показывает промежуточный набор зажатых модификаторов
+    со статусом hotkey.status_invalid и блокирует «Сохранить».
+
+    Для валидной комбинации выполняется проверка занятости
+    test_hotkey_available() с предварительным вызовом on_suspend_hotkey()
+    и обязательным on_resume_hotkey() в finally — активный глобальный
+    хоткей никогда не остаётся приостановленным (в том числе при закрытии
+    окна по крестику или Esc).
+
+    Атрибут результата:
+        self.result — dict {"enabled": bool, "modifiers": int, "vk": int,
+        "label": str} при нажатии «Сохранить» и None при отмене.
+    """
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        theme_name: str,
+        loc: Optional[LocalizationManager],
+        enabled: bool,
+        modifiers: int,
+        vk: int,
+        on_suspend_hotkey: Optional[Callable[[], None]] = None,
+        on_resume_hotkey: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.parent = parent
+        self.theme = THEMES.get(theme_name, THEMES["windows"])
+        # Сборка 15.002-паттерн: безопасный перевод с fallback на эталонную
+        # русскую локализацию (при loc=None — всегда по-русски).
+        self._tr = _make_tr(loc)
+        self.on_suspend_hotkey = on_suspend_hotkey
+        self.on_resume_hotkey = on_resume_hotkey
+        self.result: Optional[Dict[str, Any]] = None
+        # Ожидающее к сохранению сочетание
+        # {"modifiers": int, "vk": int, "label": str} либо None
+        # (режим «Отключить» / ещё ничего не нажато).
+        self._pending: Optional[Dict[str, Any]] = None
+        self._can_save = False
+
+        try:
+            self._modifiers = int(modifiers)
+        except (TypeError, ValueError):
+            self._modifiers = 0
+        try:
+            self._vk = int(vk)
+        except (TypeError, ValueError):
+            self._vk = 0
+
+        self.withdraw()
+        self.title(self._tr("hotkey.title", "Горячая клавиша вызова"))
+        self.resizable(False, False)
+        self.transient(parent)
+        self.configure(bg=self.theme["bg"], padx=16, pady=14)
+        apply_window_icon(self)
+
+        self._build_ui()
+
+        # Первичная проверка текущего состояния: при открытии окна сразу
+        # виден актуальный статус (свободен / занят / отключён).
+        if enabled and self._modifiers > 0 and self._vk > 0:
+            self._check_combo(self._modifiers, self._vk)
+        elif enabled:
+            # Включено, но передана некорректная комбинация — ждём нажатия.
+            self.capture_var.set(self._tr("hotkey.none", "Отключена"))
+            self._set_status(
+                "hotkey.status_invalid",
+                LABEL_WARN_FG,
+                "Добавьте Ctrl, Alt, Win или выберите F1–F12",
+            )
+        else:
+            self._show_disabled_state()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.bind("<KeyPress>", self._on_key_press)
+        self.bind("<Escape>", lambda _e: (self._on_cancel(), "break")[1])
+        self.bind("<Return>", self._on_return)
+
+        center_on_parent(self, parent)
+        self.deiconify()
+        self.grab_set()
+        self.focus_set()
+        # Блокирующий модальный цикл до закрытия окна (как у AssignDialog).
+        self.wait_window(self)
+
+    # ------------------------------------------------------------------
+    # Сборка интерфейса
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        t = self.theme
+
+        # Заголовок диалога
+        tk.Label(
+            self,
+            text=self._tr("hotkey.title", "Горячая клавиша вызова"),
+            font=("Segoe UI", 12, "bold"),
+            fg=t["fg"],
+            bg=t["bg"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        # Пояснение
+        tk.Label(
+            self,
+            text=self._tr("hotkey.prompt", "Нажмите желаемую комбинацию клавиш:"),
+            font=FONT_UI,
+            fg=t["fg_muted"],
+            bg=t["bg"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 10))
+
+        # Крупное акцентное поле-рамка захвата горячей клавиши
+        self.capture_var = tk.StringVar(value="")
+        self.capture_lbl = tk.Label(
+            self,
+            textvariable=self.capture_var,
+            font=FONT_CAPTURE,
+            fg=t["fg"],
+            bg=t["entry_bg"],
+            relief="solid",
+            bd=2,
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            width=22,
+            padx=12,
+            pady=10,
+        )
+        self.capture_lbl.pack(fill="x", pady=(0, 6))
+
+        # Строка мгновенного статуса под полем захвата
+        self.status_var = tk.StringVar(value="")
+        self.status_lbl = tk.Label(
+            self,
+            textvariable=self.status_var,
+            font=FONT_UI,
+            fg=t["fg_muted"],
+            bg=t["bg"],
+            anchor="w",
+        )
+        self.status_lbl.pack(fill="x", pady=(0, 6))
+
+        # Мелкая подсказка с правилами допустимых комбинаций
+        tk.Label(
+            self,
+            text=self._tr(
+                "hotkey.hint_rules",
+                "Допустимы сочетания с Ctrl, Alt, Shift, Win "
+                "или одиночные F1–F12, Pause.",
+            ),
+            font=FONT_UI_SMALL,
+            fg=t["fg_muted"],
+            bg=t["bg"],
+            justify="left",
+            anchor="w",
+            wraplength=300,
+        ).pack(fill="x", pady=(0, 12))
+
+        # Двухрядная сетка кнопок равной ширины (uniform — общая
+        # ширина колонок 0 и 1). «Отмена» строго в крайней правой ячейке.
+        btn_grid = tk.Frame(self, bg=t["bg"])
+        btn_grid.pack(fill="x")
+
+        btn_grid.columnconfigure(0, weight=1, uniform="hk_btn")
+        btn_grid.columnconfigure(1, weight=1, uniform="hk_btn")
+
+        # Верхний ряд: вспомогательные действия (обычный стиль TButton,
+        # растянуты по ширине ячеек sticky="ew").
+        ttk.Button(
+            btn_grid,
+            text=self._tr("hotkey.btn_default", "Назначить (Ctrl+Alt+Z)"),
+            command=self._on_default,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        ttk.Button(
+            btn_grid,
+            text=self._tr("hotkey.btn_clear", "Отключить"),
+            command=self._on_clear,
+        ).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        # Тонкий разделитель между вспомогательным и основным рядами.
+        ttk.Separator(
+            btn_grid,
+            orient="horizontal",
+        ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 10))
+
+        # Нижний ряд: основные кнопки («Отмена» строго самая правая).
+        self.save_btn = ttk.Button(
+            btn_grid,
+            text=self._tr("dlg.assign.save", "Сохранить"),
+            command=self._on_save,
+            style="Accent.TButton",
+        )
+        self.save_btn.grid(row=2, column=0, sticky="ew", padx=(0, 4))
+
+        self.cancel_btn = ttk.Button(
+            btn_grid,
+            text=self._tr("dlg.assign.cancel", "Отмена"),
+            command=self._on_cancel,
+        )
+        self.cancel_btn.grid(row=2, column=1, sticky="ew", padx=(4, 0))
+
+    # ------------------------------------------------------------------
+    # Служебные методы состояния
+    # ------------------------------------------------------------------
+
+    def _set_status(self, key: str, color: str, fallback: str = "") -> None:
+        """Устанавливает текст статуса (ключ локализации) и его цвет."""
+        self.status_var.set(self._tr(key, fallback or key))
+        self.status_lbl.configure(fg=color)
+
+    def _set_save_enabled(self, enabled: bool) -> None:
+        """Включает / блокирует кнопку «Сохранить»."""
+        self._can_save = bool(enabled)
+        self.save_btn.configure(state="normal" if enabled else "disabled")
+
+    def _show_disabled_state(self) -> None:
+        """Переводит диалог в отключённое состояние («Отключить» / старт)."""
+        self._pending = None
+        self.capture_var.set(self._tr("hotkey.none", "Отключена"))
+        self._set_status(
+            "hotkey.status_disabled",
+            self.theme["fg_muted"],
+            "Глобальный вызов по клавише будет отключён",
+        )
+        self._set_save_enabled(True)
+
+    def _suspend_and_restore(self, action: Callable[[], Any]) -> Any:
+        """
+        Выполняет action() с приостановкой глобальной горячей клавиши.
+
+        До вызова action() вызывает on_suspend_hotkey(), после —
+        on_resume_hotkey() даже при исключении (блок finally), чтобы
+        активный хоткей никогда не оставался приостановленным.
+        """
+        suspended = False
+        if self.on_suspend_hotkey is not None:
+            try:
+                self.on_suspend_hotkey()
+                suspended = True
+            except Exception:
+                suspended = False
+        try:
+            return action()
+        finally:
+            if suspended and self.on_resume_hotkey is not None:
+                try:
+                    self.on_resume_hotkey()
+                except Exception:
+                    pass
+
+    def _check_combo(self, modifiers: int, vk: int) -> None:
+        """
+        Проверяет комбинацию и обновляет поле захвата, статус и «Сохранить».
+
+        Свободная комбинация — статус hotkey.status_free (цвет успеха) и
+        активная кнопка «Сохранить»; занятая — hotkey.status_busy (цвет
+        ошибки) и заблокированная «Сохранить». Проверка занятости
+        выполняется с приостановкой активного хоткея.
+        """
+        label = format_hotkey(modifiers, vk)
+        self._pending = {"modifiers": modifiers, "vk": vk, "label": label}
+        self.capture_var.set(label)
+        available = self._suspend_and_restore(
+            lambda: test_hotkey_available(modifiers, vk)
+        )
+        if available:
+            self._set_status(
+                "hotkey.status_free",
+                self.theme["accent"],
+                "✓ Комбинация свободна",
+            )
+            self._set_save_enabled(True)
+        else:
+            self._set_status(
+                "hotkey.status_busy",
+                self.theme["fg_error"],
+                "⚠ Комбинация занята системой или другой программой",
+            )
+            self._set_save_enabled(False)
+
+    @staticmethod
+    def _pressed_modifiers(event: tk.Event) -> int:
+        """
+        Считывает зажатые модификаторы: WinAPI GetAsyncKeyState + event.state.
+
+        GetAsyncKeyState надёжно определяет физически удерживаемые клавиши
+        даже при нажатии Alt (когда Tkinter не передаёт KeyPress) и Win;
+        биты event.state (0x0004 Ctrl, 0x0008 / 0x20000 Alt, 0x0001 Shift)
+        дополняют картину. Возвращает битовую маску MOD_* из core_v19.
+        """
+        mods = 0
+        try:
+            user32 = ctypes.windll.user32
+            if user32.GetAsyncKeyState(0x11) & 0x8000:  # VK_CONTROL
+                mods |= MOD_CONTROL
+            if user32.GetAsyncKeyState(0x12) & 0x8000:  # VK_MENU (Alt)
+                mods |= MOD_ALT
+            if user32.GetAsyncKeyState(0x10) & 0x8000:  # VK_SHIFT
+                mods |= MOD_SHIFT
+            if (user32.GetAsyncKeyState(0x5B) & 0x8000) or (
+                user32.GetAsyncKeyState(0x5C) & 0x8000
+            ):  # VK_LWIN / VK_RWIN
+                mods |= MOD_WIN
+        except Exception:
+            pass
+        # Дополнение битами event.state Tkinter
+        try:
+            state = int(getattr(event, "state", 0) or 0)
+        except (TypeError, ValueError):
+            state = 0
+        if state & 0x0004:
+            mods |= MOD_CONTROL
+        if state & 0x0008 or state & 0x20000:
+            mods |= MOD_ALT
+        if state & 0x0001:
+            mods |= MOD_SHIFT
+        return mods
+
+    # ------------------------------------------------------------------
+    # Обработчики событий
+    # ------------------------------------------------------------------
+
+    def _on_key_press(self, event: tk.Event) -> str:
+        """Перехват нажатия клавиши: захват комбинации горячей клавиши."""
+        try:
+            vk = int(getattr(event, "keycode", 0) or 0)
+        except (TypeError, ValueError):
+            return "break"
+        modifiers = self._pressed_modifiers(event)
+
+        # Esc без модификаторов — закрыть диалог как «Отмена»
+        if vk == 0x1B and modifiers == 0:
+            self._on_cancel()
+            return "break"
+
+        # Нажата сама клавиша-модификатор: промежуточный набор зажатых
+        # модификаторов (например, Ctrl+Alt+...) и блокировка «Сохранить».
+        if vk in _MODIFIER_VKS:
+            self._pending = None
+            self.capture_var.set(format_hotkey(modifiers, 0) or "…")
+            self._set_status(
+                "hotkey.status_invalid",
+                LABEL_WARN_FG,
+                "Добавьте Ctrl, Alt, Win или выберите F1–F12",
+            )
+            self._set_save_enabled(False)
+            return "break"
+
+        # Основная клавиша: проверка допустимости комбинации
+        if not is_valid_hotkey(modifiers, vk):
+            self._pending = None
+            self.capture_var.set(format_hotkey(modifiers, vk))
+            self._set_status(
+                "hotkey.status_invalid",
+                LABEL_WARN_FG,
+                "Добавьте Ctrl, Alt, Win или выберите F1–F12",
+            )
+            self._set_save_enabled(False)
+            return "break"
+
+        self._check_combo(modifiers, vk)
+        return "break"
+
+    def _on_default(self) -> None:
+        """Кнопка «По умолчанию»: Ctrl+Alt+Z с немедленной проверкой."""
+        self._check_combo(DEFAULT_HOTKEY_MODIFIERS, DEFAULT_HOTKEY_VK)
+
+    def _on_clear(self) -> None:
+        """Кнопка «Отключить»: отключённое состояние, «Сохранить» активна."""
+        self._show_disabled_state()
+
+    def _on_save(self) -> None:
+        """Кнопка «Сохранить»: формирует self.result и закрывает диалог."""
+        if self._pending is not None:
+            self.result = {
+                "enabled": True,
+                "modifiers": self._pending["modifiers"],
+                "vk": self._pending["vk"],
+                "label": self._pending["label"],
+            }
+        else:
+            # Режим «Отключить»: сохранение отключённого состояния
+            self.result = {
+                "enabled": False,
+                "modifiers": 0,
+                "vk": 0,
+                "label": self._tr("hotkey.none", "Отключена"),
+            }
+        self._close()
+
+    def _on_return(self, _event: tk.Event) -> str:
+        """Enter сохраняет комбинацию, если кнопка «Сохранить» активна."""
+        if self._can_save:
+            self._on_save()
+        return "break"
+
+    def _on_cancel(self, _event: Optional[tk.Event] = None) -> None:
+        """Кнопка «Отмена» / Esc / крестик: результат остаётся None."""
+        self._close()
+
+    def _close(self) -> None:
+        """
+        Гарантированно закрывает диалог.
+
+        Активный глобальный хоткей не может остаться приостановленным:
+        каждая пара on_suspend_hotkey / on_resume_hotkey замыкается в
+        finally метода _suspend_and_restore, здесь дополнительно снимается
+        модальный захват окна и оно уничтожается.
+        """
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass

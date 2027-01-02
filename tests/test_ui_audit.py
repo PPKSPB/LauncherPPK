@@ -16,7 +16,14 @@ LauncherPPK — автоматический UI-аудитор (tests/test_ui_au
     плитки — нативные tk.Menu: состояние «Запускать свёрнутым»
     (disabled/normal), переключение автозапуска и привязка переменных;
   • test_assign_dialog_url_adaptive_fields — скрытие «Аргументов» и UAC
-    при выборе типа URL.
+    при выборе типа URL;
+  • test_grid_switch_speed_2x2_5x5 — скорость переключения сетки
+    2x2 -> 5x5 -> 2x2 (3 цикла, замер time.perf_counter(), среднее
+    <= 150.0 мс), все 25 слотов заполнены службами из SERVICES;
+  • test_localization_auto_sync_new_keys — автоактуализация
+    устаревшего localization.json при загрузке: недостающие встроенные
+    ключи дописываются в файл, пользовательские значения и язык
+    «de» не затираются.
 
 Изоляция (AGENTS.md §6), 4 уровня в setUp/tearDown каждого теста:
   1) все пути каталога данных подменяются на tempfile.TemporaryDirectory
@@ -33,6 +40,7 @@ LauncherPPK — автоматический UI-аудитор (tests/test_ui_au
 """
 
 import datetime
+import json
 import os
 import re
 import sys
@@ -45,18 +53,22 @@ import tkinter as tk
 from tkinter import ttk
 
 # Каталог проекта (родительский каталог папки tests/) — в sys.path,
-# чтобы модули core_v18 / dialogs_v18 / main_v18 импортировались
+# чтобы модули core_v19 / dialogs_v19 / main_v19 импортировались
 # при прямом запуске «python tests/test_ui_audit.py».
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-import core_v18
-import dialogs_v18
-import main_v18
+import core_v19
+import dialogs_v19
+import main_v19
 
 REPORT_DIR = os.path.join(PROJECT_ROOT, "Test_Results")
 REPORT_PATH = os.path.join(REPORT_DIR, "audit_report.md")
+
+# Метрики производительности для отчёта: заполняются тестами,
+# печатаются в разделе «Производительность» audit_report.md.
+AUDIT_METRICS: dict = {}
 
 # «Сырой» ключ локализации, просочившийся в текст интерфейса
 # (виды: menu.*, dlg.*, btn.*, dialog.* и другие префиксы проекта).
@@ -83,17 +95,17 @@ class IsolatedUITestBase(unittest.TestCase):
 
         # Пути ядра: BASE_DIR / APP_DIR / config.json / localization.json /
         # кэш launcher.ico — строго во временный каталог.
-        self._start_patch(mock.patch.object(core_v18, "get_base_dir", lambda: self.tmp_dir))
-        self._start_patch(mock.patch.object(core_v18, "APP_DIR", self.tmp_dir))
-        self._start_patch(mock.patch.object(main_v18, "APP_DIR", self.tmp_dir))
+        self._start_patch(mock.patch.object(core_v19, "get_base_dir", lambda: self.tmp_dir))
+        self._start_patch(mock.patch.object(core_v19, "APP_DIR", self.tmp_dir))
+        self._start_patch(mock.patch.object(main_v19, "APP_DIR", self.tmp_dir))
         self._start_patch(mock.patch.object(
-            core_v18, "get_config_path",
-            lambda: os.path.join(self.tmp_dir, core_v18.CONFIG_FILENAME)))
+            core_v19, "get_config_path",
+            lambda: os.path.join(self.tmp_dir, core_v19.CONFIG_FILENAME)))
         self._start_patch(mock.patch.object(
-            core_v18, "get_localization_path",
-            lambda: os.path.join(self.tmp_dir, core_v18.LOCALIZATION_FILENAME)))
+            core_v19, "get_localization_path",
+            lambda: os.path.join(self.tmp_dir, core_v19.LOCALIZATION_FILENAME)))
         self._start_patch(mock.patch.object(
-            core_v18, "_get_icon_cache_path",
+            core_v19, "_get_icon_cache_path",
             lambda: os.path.join(self.tmp_dir, "LauncherPPK", "launcher.ico")))
         self._start_patch(mock.patch.dict(os.environ, {"LOCALAPPDATA": self.tmp_dir}))
 
@@ -103,27 +115,27 @@ class IsolatedUITestBase(unittest.TestCase):
         self._start_patch(mock.patch("os.startfile"))
         self._start_patch(mock.patch("ctypes.windll.shell32.ShellExecuteW"))
         self._start_patch(mock.patch.object(
-            core_v18, "set_windows_autostart",
+            core_v19, "set_windows_autostart",
             new=mock.MagicMock(return_value=(True, ""))))
         self._start_patch(mock.patch.object(
-            core_v18, "launch_slot",
+            core_v19, "launch_slot",
             new=mock.MagicMock(return_value=(True, ""))))
 
         # --- Уровень 3: системный трей и Single Instance ---
         self._start_patch(mock.patch.object(
-            core_v18, "SystemTrayIcon", new=mock.MagicMock()))
+            core_v19, "SystemTrayIcon", new=mock.MagicMock()))
         self._start_patch(mock.patch.object(
-            main_v18, "SystemTrayIcon", new=mock.MagicMock()))
+            main_v19, "SystemTrayIcon", new=mock.MagicMock()))
         self._start_patch(mock.patch.object(
-            core_v18, "acquire_single_instance",
+            core_v19, "acquire_single_instance",
             new=mock.MagicMock(return_value=(True, None))))
         self._start_patch(mock.patch.object(
-            core_v18, "release_single_instance", new=mock.MagicMock()))
+            core_v19, "release_single_instance", new=mock.MagicMock()))
         self._start_patch(mock.patch.object(
-            core_v18, "check_activate_event",
+            core_v19, "check_activate_event",
             new=mock.MagicMock(return_value=False)))
         self._start_patch(mock.patch.object(
-            main_v18, "check_activate_event",
+            main_v19, "check_activate_event",
             new=mock.MagicMock(return_value=False)))
 
         # --- Уровень 4: скрытое корневое окно ---
@@ -132,6 +144,19 @@ class IsolatedUITestBase(unittest.TestCase):
 
     def tearDown(self):
         try:
+            # Отмена висющих after-таймеров LauncherApp (опрос процессов
+            # и отложенное обновление индикаторов), чтобы после
+            # root.destroy() не возникало «invalid command name» в Tk.
+            app = getattr(self, "_last_app", None)
+            if app is not None:
+                for attr in ("_proc_poll_id", "_indicator_after_id"):
+                    after_id = getattr(app, attr, None)
+                    if after_id is not None:
+                        try:
+                            self.root.after_cancel(after_id)
+                        except Exception:
+                            pass
+                        setattr(app, attr, None)
             root = getattr(self, "root", None)
             if root is not None:
                 root.destroy()
@@ -153,19 +178,21 @@ class IsolatedUITestBase(unittest.TestCase):
 
     def _make_localization(self, lang="ru"):
         """LocalizationManager с загрузкой localization.json из временного каталога."""
-        loc = core_v18.LocalizationManager()
-        loc.load(os.path.join(self.tmp_dir, core_v18.LOCALIZATION_FILENAME))
+        loc = core_v19.LocalizationManager()
+        loc.load(os.path.join(self.tmp_dir, core_v19.LOCALIZATION_FILENAME))
         loc.set_language(lang)
         return loc
 
     def _make_app(self, lang="ru"):
         """LauncherApp над скрытым root (трей и Single Instance замоканы)."""
-        app = main_v18.LauncherApp(
+        app = main_v19.LauncherApp(
             self.root,
             instance_mutex=None,
             activate_event=None,
             localization=self._make_localization(lang),
         )
+        # Запоминаем экземпляр: tearDown отменяет его after-таймеры.
+        self._last_app = app
         # LauncherApp в конце __init__ показывает окно — скрываем снова.
         self.root.withdraw()
         return app
@@ -326,7 +353,7 @@ class IsolatedUITestBase(unittest.TestCase):
         loc = self._make_localization(lang)
         results = []
         holder = {}
-        orig_init = dialogs_v18.AssignDialog.__init__
+        orig_init = dialogs_v19.AssignDialog.__init__
         orig_wait = tk.Misc.wait_window
 
         def spy_init(_self, *args, **kwargs):
@@ -360,9 +387,9 @@ class IsolatedUITestBase(unittest.TestCase):
         after_id = {"id": None, "safe": None}
         self.root.deiconify()
         try:
-            with mock.patch.object(dialogs_v18.AssignDialog, "__init__", spy_init), \
+            with mock.patch.object(dialogs_v19.AssignDialog, "__init__", spy_init), \
                     mock.patch.object(tk.Misc, "wait_window", spy_wait):
-                dialogs_v18.AssignDialog(self.root, theme_key, set(), slot, loc)
+                dialogs_v19.AssignDialog(self.root, theme_key, set(), slot, loc)
         finally:
             # Отменяем висющие таймеры драйвера, чтобы они не сработали
             # после уничтожения root («invalid command name» в Tk).
@@ -456,7 +483,7 @@ class TestUIAudit(IsolatedUITestBase):
                         button.invoke()
 
                 results, holder = self._run_modal(
-                    lambda: dialogs_v18.ask_confirm_dialog(
+                    lambda: dialogs_v19.ask_confirm_dialog(
                         self.root, title, message, confirm_text, "windows", loc),
                     drive_confirm_scan,
                 )
@@ -475,7 +502,7 @@ class TestUIAudit(IsolatedUITestBase):
                         self.root.update()
 
                 results, _ = self._run_modal(
-                    lambda: dialogs_v18.show_about_dialog(self.root, "windows", loc),
+                    lambda: dialogs_v19.show_about_dialog(self.root, "windows", loc),
                     drive_about_scan,
                 )
                 self._assert_results(results)
@@ -505,7 +532,7 @@ class TestUIAudit(IsolatedUITestBase):
 
         for key in ("windows", "day", "night"):
             with self.subTest(theme=key):
-                palette = core_v18.THEMES[key]
+                palette = core_v19.THEMES[key]
 
                 # Главное окно: переключение темы без TclError, палитра применена.
                 app._on_change_theme(key)
@@ -537,7 +564,7 @@ class TestUIAudit(IsolatedUITestBase):
 
                 # Диалог подтверждения в цветах темы.
                 results, _ = self._run_modal(
-                    lambda k=key: dialogs_v18.ask_confirm_dialog(
+                    lambda k=key: dialogs_v19.ask_confirm_dialog(
                         self.root, "Аудит темы", "Проверка фона", "ОК", k),
                     self._make_bg_check_driver(palette),
                 )
@@ -545,7 +572,7 @@ class TestUIAudit(IsolatedUITestBase):
 
                 # Окно «О программе» в цветах темы.
                 results, _ = self._run_modal(
-                    lambda k=key: dialogs_v18.show_about_dialog(self.root, k),
+                    lambda k=key: dialogs_v19.show_about_dialog(self.root, k),
                     self._make_bg_check_driver(palette),
                 )
                 self._assert_results(results)
@@ -626,7 +653,7 @@ class TestUIAudit(IsolatedUITestBase):
                             "Esc не закрыл диалог подтверждения"))
 
         results, _ = self._run_modal(
-            lambda: dialogs_v18.ask_confirm_dialog(
+            lambda: dialogs_v19.ask_confirm_dialog(
                 self.root, "Аудит", "Esc-проверка", "ОК", "windows"),
             drive_confirm,
         )
@@ -646,7 +673,7 @@ class TestUIAudit(IsolatedUITestBase):
                             "Esc не закрыл окно «О программе»"))
 
         results, _ = self._run_modal(
-            lambda: dialogs_v18.show_about_dialog(self.root, "windows"),
+            lambda: dialogs_v19.show_about_dialog(self.root, "windows"),
             drive_about,
         )
         self._assert_results(results)
@@ -692,7 +719,7 @@ class TestUIAudit(IsolatedUITestBase):
             self.root.update()
 
         results, _ = self._run_modal(
-            lambda: dialogs_v18.ask_confirm_dialog(
+            lambda: dialogs_v19.ask_confirm_dialog(
                 self.root, "Аудит кнопок", "Проверка порядка", confirm_text,
                 "windows", loc),
             drive_confirm,
@@ -757,7 +784,7 @@ class TestUIAudit(IsolatedUITestBase):
         self.assertEqual(app.grid_menu.type(0), "radiobutton")
         self.assertEqual(
             app.grid_menu.entrycget(0, "label"),
-            app.tr("grid.size", rows=core_v18.MIN_GRID, cols=core_v18.MIN_GRID))
+            app.tr("grid.size", rows=core_v19.MIN_GRID, cols=core_v19.MIN_GRID))
         self.assertEqual(
             str(app.grid_menu.entrycget(0, "variable")), str(app.grid_var),
             "Радиопункт «Размер сетки» не привязан к grid_var")
@@ -779,7 +806,7 @@ class TestUIAudit(IsolatedUITestBase):
                 "Чекбокс UAC скрыт при выбранной службе"))
 
             # Тип URL — «Аргументы» и UAC скрываются.
-            dlg._apply_choice(dialogs_v18.CHOICE_URL)
+            dlg._apply_choice(dialogs_v19.CHOICE_URL)
             self.root.update()
             results.append((
                 not dlg.args_entry.winfo_ismapped(),
@@ -789,7 +816,7 @@ class TestUIAudit(IsolatedUITestBase):
                 "Чекбокс UAC не скрыт при типе URL"))
 
             # Тип «системная служба» — поля снова отображаются.
-            service_id = core_v18.SERVICES[0]["id"]
+            service_id = core_v19.SERVICES[0]["id"]
             dlg._apply_choice(service_id)
             self.root.update()
             results.append((
@@ -800,7 +827,7 @@ class TestUIAudit(IsolatedUITestBase):
                 "Чекбокс UAC не восстановлен при службе"))
 
             # Тип «Обзор (программа или файл)» — поля видны.
-            dlg._apply_choice(dialogs_v18.CHOICE_FILE)
+            dlg._apply_choice(dialogs_v19.CHOICE_FILE)
             self.root.update()
             results.append((
                 dlg.args_entry.winfo_ismapped(),
@@ -815,6 +842,136 @@ class TestUIAudit(IsolatedUITestBase):
 
         results = self._run_assign_dialog(drive)
         self._assert_results(results)
+
+    # ==================== 7. скорость переключения сетки 2x2 <-> 5x5 ====================
+
+    def test_grid_switch_speed_2x2_5x5(self):
+        # Все 25 слотов заполнены встроенными службами из SERVICES:
+        # resize_slots подменён шаблоном, возвращающим полный список
+        # (при сжатии потерь нет — диалог подтверждения не вызывается).
+        full_slots = [
+            core_v19.make_service_slot(svc["id"]) for svc in core_v19.SERVICES
+        ]
+        self.assertEqual(len(full_slots), len(core_v19.SERVICES))
+        self.assertEqual(len(full_slots), 25)
+        self._start_patch(mock.patch.object(
+            main_v19, "resize_slots",
+            side_effect=lambda _old, _or, _oc, nr, nc: (
+                list(full_slots[: nr * nc]), 0)))
+        # Страховка: даже при потере слотов модальный диалог не блокирует тест.
+        self._start_patch(mock.patch.object(
+            main_v19, "ask_confirm_dialog", return_value=True))
+
+        # Изолированный экземпляр со стартовой сеткой 2x2 (default_config).
+        app = self._make_app()
+        self.assertEqual(
+            (int(app.config["rows"]), int(app.config["cols"])),
+            (core_v19.MIN_GRID, core_v19.MIN_GRID),
+            "Стартовая сетка должна быть 2x2")
+
+        # Прогревочный кадр: первая отрисовка и кэш иконок/светодиодов.
+        app.root.update()
+
+        # 3 цикла переключения 2x2 -> 5x5 -> 2x2; замеряется только
+        # переход 2x2 -> 5x5 (включая app.root.update()).
+        limit_ms = 150.0
+        times_ms = []
+        for _ in range(3):
+            start = time.perf_counter()
+            app._on_change_grid(core_v19.MAX_GRID, core_v19.MAX_GRID)
+            app.root.update()
+            times_ms.append((time.perf_counter() - start) * 1000.0)
+            app._on_change_grid(core_v19.MIN_GRID, core_v19.MIN_GRID)
+            app.root.update()
+
+        avg_ms = sum(times_ms) / len(times_ms)
+        AUDIT_METRICS["grid_switch_2x2_5x5"] = {
+            "times_ms": times_ms,
+            "avg_ms": avg_ms,
+            "limit_ms": limit_ms,
+        }
+        self.assertLessEqual(
+            avg_ms, limit_ms,
+            "Среднее время переключения 2x2 -> 5x5 {:.1f} мс превышает "
+            "норматив {:.1f} мс".format(avg_ms, limit_ms))
+
+    # ==================== 8. автоактуализация localization.json ====================
+
+    def test_localization_auto_sync_new_keys(self):
+        # Устаревший localization.json во временном каталоге: в блоках
+        # ru/en нет новых ключей (menu.hotkey, hotkey.title), значение
+        # существующего ключа menu.settings изменено пользователем,
+        # добавлен собственный язык «de».
+        old_data = {
+            "ru": {
+                "name": "Русский",
+                "strings": {
+                    "menu.settings": "Мои настройки",
+                },
+            },
+            "en": {
+                "name": "English",
+                "strings": {
+                    "menu.settings": "My Settings",
+                },
+            },
+            "de": {
+                "name": "Deutsch",
+                "strings": {
+                    "menu.settings": "Meine Einstellungen",
+                    "custom.only": "Только мой ключ",
+                },
+            },
+        }
+        temp_path = os.path.join(self.tmp_dir, core_v19.LOCALIZATION_FILENAME)
+        with open(temp_path, "w", encoding="utf-8") as stream:
+            json.dump(old_data, stream, ensure_ascii=False, indent=2)
+
+        loc = core_v19.LocalizationManager()
+        error = loc.load(temp_path)
+        self.assertIsNone(
+            error, "Неожиданная ошибка загрузки устаревшего localization.json")
+
+        # Файл на диске актуализирован: дописаны все недостающие
+        # встроенные ключи блоков ru/en (включая menu.hotkey/hotkey.title).
+        with open(temp_path, "r", encoding="utf-8") as stream:
+            saved = json.load(stream)
+        for code in ("ru", "en"):
+            saved_strings = saved[code]["strings"]
+            self.assertIn(
+                "menu.hotkey", saved_strings,
+                "Ключ menu.hotkey не добавлен в блок {}".format(code))
+            self.assertIn(
+                "hotkey.title", saved_strings,
+                "Ключ hotkey.title не добавлен в блок {}".format(code))
+            for key in core_v19.BUILTIN_LOCALIZATIONS[code]["strings"]:
+                self.assertIn(
+                    key, saved_strings,
+                    "Ключ {} всё ещё отсутствует в блоке {}".format(key, code))
+
+        # Пользовательское значение существующего ключа не перезаписано.
+        self.assertEqual(
+            saved["ru"]["strings"]["menu.settings"], "Мои настройки",
+            "Пользовательский перевод menu.settings перезаписан")
+        self.assertEqual(
+            saved["en"]["strings"]["menu.settings"], "My Settings",
+            "Пользовательский перевод menu.settings (en) перезаписан")
+
+        # Пользовательский язык «de» сохранён полностью, без изменений.
+        self.assertEqual(saved["de"]["name"], "Deutsch")
+        self.assertEqual(
+            saved["de"]["strings"],
+            old_data["de"]["strings"],
+            "Пользовательский язык «de» был изменён автоактуализацией")
+
+        # В файл добавлена служебная памятка «_help».
+        self.assertIn("_help", saved)
+
+        # В памяти менеджеру доступны и дописанные ключи, и значение
+        # пользователя (перезаписи в памяти не произошло).
+        self.assertIn("menu.hotkey", loc.languages["ru"])
+        self.assertEqual(loc.languages["ru"]["menu.settings"], "Мои настройки")
+        self.assertIn("de", loc.languages)
 
 
 class _AuditTestResult(unittest.TextTestResult):
@@ -877,7 +1034,7 @@ def _write_audit_report(result):
         "# Отчёт автоматического UI-аудита LauncherPPK",
         "",
         "- Дата прогона: {}".format(now),
-        "- Версия приложения: {}".format(core_v18.APP_VERSION),
+        "- Версия приложения: {}".format(core_v19.APP_VERSION),
         "- Всего тестов: {}".format(result.testsRun),
         "- Успешно: {}".format(passed),
         "- Провалено/ошибок: {}".format(failed),
@@ -897,6 +1054,25 @@ def _write_audit_report(result):
         detail_text = "; ".join(details) if details else "PASS"
         lines.append("| {} | {} | {} ({}) |".format(index, test_id, overall, detail_text))
     lines.append("")
+
+    # Раздел «Производительность»: метрики, собранные тестами.
+    grid_metrics = AUDIT_METRICS.get("grid_switch_2x2_5x5")
+    if grid_metrics is not None:
+        lines.append("## Производительность")
+        lines.append("")
+        lines.append(
+            "| Метрика | Замеры, мс | Среднее, мс | Норматив | Статус |")
+        lines.append("|---------|-----------|-------------|----------|--------|")
+        times = ", ".join(
+            "{:.1f}".format(value) for value in grid_metrics["times_ms"])
+        status = (
+            "PASS" if grid_metrics["avg_ms"] <= grid_metrics["limit_ms"]
+            else "FAIL")
+        lines.append(
+            "| Переключение сетки 2x2 -> 5x5 | {} | {:.1f} | <= {:.1f} | {} |".format(
+                times, grid_metrics["avg_ms"],
+                grid_metrics["limit_ms"], status))
+        lines.append("")
 
     with open(REPORT_PATH, "w", encoding="utf-8") as stream:
         stream.write("\n".join(lines))
