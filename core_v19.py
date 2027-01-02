@@ -34,6 +34,7 @@ import datetime
 import json
 import locale
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -44,7 +45,7 @@ import tkinter as tk
 import webbrowser
 import winreg
 import zlib
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 # Единые константы метаданных приложения
@@ -1406,6 +1407,371 @@ def validate_launch_args(args: str) -> Tuple[bool, str]:
     return True, ""
 
 
+# Сборка 20: кэш путей к .exe из ярлыков .lnk (ключ: (путь, mtime файла)).
+_LNK_EXE_CACHE: Dict[Tuple[str, float], str] = {}
+
+
+def _extract_exe_from_lnk(lnk_path: str) -> str:
+    """
+    Сборка 20: читает бинарное содержимое ярлыка .lnk и извлекает из
+    ASCII / UTF-16LE строк путь к целевому .exe-файлу. Результат кэшируется
+    по (путь, mtime). Возвращает имя исполняемого файла в нижнем регистре
+    (os.path.basename), если оно оканчивается на '.exe', иначе ''.
+    """
+    cache_key = None
+    try:
+        mtime = os.stat(lnk_path).st_mtime
+        cache_key = (lnk_path, mtime)
+        if cache_key in _LNK_EXE_CACHE:
+            return _LNK_EXE_CACHE[cache_key]
+    except OSError:
+        cache_key = None
+    result = ""
+    try:
+        with open(lnk_path, "rb") as fh:
+            data = fh.read()
+        candidates = set()
+        # ASCII-строки (печатные символы подряд).
+        for match in re.findall(rb"[\x20-\x7e]{4,}", data):
+            candidates.add(match.decode("ascii", "ignore"))
+        # UTF-16LE-строки (печатный символ + нулевой байт подряд).
+        for match in re.findall(rb"(?:[\x20-\x7e]\x00){4,}", data):
+            candidates.add(match.decode("utf-16-le", "ignore"))
+        for text in candidates:
+            name = text.strip().strip('"').strip("'")
+            if "\\" not in name and "/" not in name:
+                # Оставляем только полные пути — одиночные имена без каталога
+                # в .lnk обычно не являются целевым исполняемым файлом.
+                continue
+            base = os.path.basename(name.replace("/", "\\"))
+            if base.lower().endswith(".exe"):
+                result = base.lower()
+                break
+    except OSError:
+        result = ""
+    if cache_key is not None:
+        _LNK_EXE_CACHE[cache_key] = result
+    return result
+
+
+def resolve_slot_process_names(slot: Dict[str, Any]) -> Set[str]:
+    """
+    Сборка 20: возвращает множество имён процессов (в нижнем регистре),
+    соответствующих слоту кнопки, независимо от способа запуска
+    (через LauncherPPK или вручную пользователем — Ctrl+Alt+Del, ярлык и т.д.).
+
+    Для kind == KIND_FILE извлекает имя .exe из целевого пути напрямую
+    либо из ярлыка .lnk; системные оболочки (explorer.exe, cmd.exe и др.)
+    исключаются, чтобы их окна не считались окнами назначенной программы.
+
+    Для kind == KIND_SERVICE сопоставляет имя процесса только с теми службами,
+    у которых есть собственный .exe; для .msc/.cpl/cmd/search/startup/desk
+    возвращает пустое множество — иначе один процесс mmc.exe или explorer.exe
+    подсвечивал бы сразу все оснастки.
+    """
+    kind = slot.get("kind", KIND_EMPTY)
+    if kind == KIND_FILE:
+        target = str(slot.get("target", "")).strip()
+        target = target.strip('"').strip("'")
+        target = os.path.expandvars(target)
+        if not target:
+            return set()
+        target_lower = target.lower()
+        exe = ""
+        if target_lower.endswith(".exe"):
+            exe = os.path.basename(target).lower()
+        elif target_lower.endswith(".lnk"):
+            exe = _extract_exe_from_lnk(target)
+        if not exe or exe in (
+            "explorer.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+            "conhost.exe", "rundll32.exe", "msiexec.exe", "launcherppk.exe",
+        ):
+            return set()
+        return {exe}
+    if kind == KIND_SERVICE:
+        sid = str(slot.get("service_id", ""))
+        svc = SERVICES_BY_ID.get(sid)
+        if not svc:
+            return set()
+        # Службы с собственным исполняемым файлом; остальные (.msc / .cpl /
+        # cmd / search / startup / desk) обрабатываются через заголовки окон
+        # в _focus_existing_service_window, здесь намеренно исключены.
+        exe_services = (
+            "taskmgr", "msinfo", "regedit", "msconfig", "cleanmgr",
+            "rstrui", "netplwiz", "winver", "resmon",
+        )
+        if sid not in exe_services:
+            return set()
+        if sid == "resmon":
+            # Монитор ресурсов мог быть открыт из сводки производительности.
+            return {"resmon.exe", "perfmon.exe"}
+        return {os.path.basename(str(svc.get("cmd", ""))).lower()}
+    return set()
+
+
+# Служебные .msc snap-in: окна рисует mmc.exe, различаем по заголовку.
+_SERVICE_MSC_KEYWORDS = {
+    "devmgmt": ("диспетчер устройств", "device manager"),
+    "services": ("службы", "services"),
+    "diskmgmt": ("управление дисками", "disk management"),
+    "eventvwr": ("просмотр событий", "event viewer"),
+    "taskschd": ("планировщик заданий", "task scheduler"),
+    "firewall": ("брандмауэр", "firewall"),
+}
+# Апплеты control: окно принадлежит explorer.exe / control.exe,
+# различаем только по заголовку окна.
+_SERVICE_CPL_KEYWORDS = {
+    "control": ("панель управления", "control panel"),
+    "ncpa": ("сетевые подключения", "network connections"),
+    "appwiz": ("программы и компоненты", "programs and features"),
+    "powercfg": ("электропитание", "power options"),
+    "mmsys": ("звук", "sound"),
+    "sysdm": ("свойства системы", "system properties"),
+}
+# Службы с собственным исполняемым файлом.
+_SERVICE_EXE_IDS = (
+    "taskmgr", "msinfo", "regedit", "msconfig", "cleanmgr",
+    "rstrui", "netplwiz", "winver", "resmon",
+)
+
+
+def get_running_process_names() -> Set[str]:
+    """
+    Сборка 20: собирает множество имён всех запущенных процессов Windows
+    (в нижнем регистре) через WinAPI CreateToolhelp32Snapshot /
+    Process32FirstW / Process32NextW. На других ОС или при ошибке
+    возвращает пустое множество.
+    """
+    if os.name != "nt":
+        return set()
+    try:
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        # TH32CS_SNAPPROCESS = 0x00000002, снимок всех процессов системы.
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snapshot or snapshot == -1:
+            return set()
+        names: Set[str] = set()
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+                while True:
+                    name = entry.szExeFile.strip().lower()
+                    if name:
+                        names.add(name)
+                    if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                        break
+        finally:
+            kernel32.CloseHandle(snapshot)
+        return names
+    except Exception:
+        return set()
+
+
+def get_running_service_ids(running_procs: Optional[Set[str]] = None) -> Set[str]:
+    """
+    Сборка 20: собирает множество service_id встроенных системных служб,
+    которые считаются запущенными. Для exe-служб сопоставляет имена процессов,
+    для .msc-служб — процесс mmc.exe + ключевые слова в заголовке окна,
+    для .cpl-апплетов, cmd, автозагрузки и параметров экрана — заголовки окон
+    верхнего уровня. При необходимости снимок процессов берётся через
+    get_running_process_names(). Возвращает Set[str] активных service_id.
+    """
+    if running_procs is None:
+        running_procs = get_running_process_names()
+    active: Set[str] = set()
+
+    # Exe-службы: сопоставление по имени процесса.
+    for sid in _SERVICE_EXE_IDS:
+        if sid == "resmon":
+            # Монитор ресурсов мог быть открыт из сводки производительности.
+            if running_procs & {"resmon.exe", "perfmon.exe"}:
+                active.add("resmon")
+        else:
+            svc = SERVICES_BY_ID.get(sid)
+            if not svc:
+                continue
+            if os.path.basename(str(svc.get("cmd", ""))).lower() in running_procs:
+                active.add(sid)
+
+    # Командная строка: отдельный признак по процессу cmd.exe.
+    if "cmd.exe" in running_procs:
+        active.add("cmd")
+
+    # Оконные службы (.msc / .cpl / startup / desk) — по заголовкам окон.
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+
+            enum_proc_type = ctypes.WINFUNCTYPE(
+                ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
+            )
+
+            def _enum_proc(hwnd: int, lparam: int) -> bool:
+                try:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                    if user32.GetWindow(hwnd, 4):
+                        return True
+                    if user32.GetWindowTextLengthW(hwnd) == 0:
+                        return True
+                    pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    proc_name = ""
+                    title = ""
+                    if pid.value:
+                        # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) — доступный
+                        # без повышения прав доступ к процессам от админа.
+                        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+                        if handle:
+                            try:
+                                path_buf = ctypes.create_unicode_buffer(260)
+                                path_size = wintypes.DWORD(260)
+                                if kernel32.QueryFullProcessImageNameW(
+                                    handle, 0, path_buf, ctypes.byref(path_size)
+                                ):
+                                    proc_name = os.path.basename(
+                                        path_buf.value
+                                    ).lower()
+                            finally:
+                                kernel32.CloseHandle(handle)
+                        title_buf = ctypes.create_unicode_buffer(512)
+                        user32.GetWindowTextW(hwnd, title_buf, 512)
+                        title = title_buf.value
+                    title_lower = title.lower()
+                    for sid, keywords in _SERVICE_MSC_KEYWORDS.items():
+                        if (
+                            proc_name == "mmc.exe"
+                            and any(k in title_lower for k in keywords)
+                        ):
+                            active.add(sid)
+                    for sid, keywords in _SERVICE_CPL_KEYWORDS.items():
+                        if any(k in title_lower for k in keywords):
+                            active.add(sid)
+                    if proc_name == "explorer.exe" and any(
+                        k in title_lower for k in ("автозагрузка", "startup")
+                    ):
+                        active.add("startup")
+                    if proc_name in (
+                        "applicationframehost.exe",
+                        "systemsettings.exe",
+                    ) and any(
+                        k in title_lower
+                        for k in ("дисплей", "экран", "display",
+                                  "параметры", "settings")
+                    ):
+                        active.add("desk")
+                except Exception:
+                    pass
+                return True
+
+            user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+        except Exception:
+            pass
+    return active
+
+
+def _focus_existing_app_window(exe_names: Set[str], target_path: str = "") -> bool:
+    """
+    Сборка 20: по аналогии с _focus_existing_service_window ищет уже открытое
+    окно приложения для kind == KIND_FILE и выводит его на передний план
+    вместо создания дубликата. Перебирает видимые окна верхнего уровня без
+    владельца, определяет полный путь процесса через OpenProcess +
+    QueryFullProcessImageNameW и сопоставляет его с exe_names. Если target_path
+    указывает на существующий .exe, сначала предпочитает точное совпадение
+    полного пути, при его отсутствии фоллбэчит на совпадение по имени
+    процесса. Возвращает True, если окно найдено и выведено на передний план.
+    """
+    if os.name != "nt" or not exe_names:
+        return False
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        # Канонический путь целевого .exe для точного сопоставления.
+        exact_norm = ""
+        if target_path.lower().endswith(".exe") and os.path.isfile(target_path):
+            exact_norm = os.path.normcase(os.path.abspath(target_path))
+
+        # Собираем (hwnd, полный путь процесса) по видимым окнам верхнего уровня.
+        windows: List[Tuple[int, str]] = []
+        enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_proc(hwnd: int, lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                if user32.GetWindow(hwnd, 4):
+                    return True
+                if user32.GetWindowTextLengthW(hwnd) == 0:
+                    return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                full_path = ""
+                if pid.value:
+                    # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) — доступный без
+                    # повышения прав доступ к процессам, запущенным от админа.
+                    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+                    if handle:
+                        try:
+                            path_buf = ctypes.create_unicode_buffer(260)
+                            path_size = wintypes.DWORD(260)
+                            if kernel32.QueryFullProcessImageNameW(
+                                handle, 0, path_buf, ctypes.byref(path_size)
+                            ):
+                                full_path = path_buf.value
+                        finally:
+                            kernel32.CloseHandle(handle)
+                windows.append((hwnd, full_path))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+
+        # Первый проход: точное совпадение полного пути (если задано).
+        if exact_norm:
+            for hwnd, full_path in windows:
+                if not full_path:
+                    continue
+                if os.path.basename(full_path).lower() not in exe_names:
+                    continue
+                if os.path.normcase(os.path.abspath(full_path)) == exact_norm:
+                    if _toggle_or_bring_window(hwnd):
+                        return True
+        # Фоллбэк: совпадение по имени процесса из exe_names.
+        for hwnd, full_path in windows:
+            if not full_path:
+                continue
+            if os.path.basename(full_path).lower() in exe_names:
+                if _toggle_or_bring_window(hwnd):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def _bring_window_to_front(hwnd: int) -> bool:
     """
     Сборка 17: выводит окно на передний план строго средствами WinAPI.
@@ -1442,6 +1808,147 @@ def _bring_window_to_front(hwnd: int) -> bool:
         return False
 
 
+# Сборка 20: HWND окна, выведенного на передний план последним кликом по
+# плитке LauncherPPK. Повторный клик по тому же окну сворачивает его
+# (переключение «окно ↔ LauncherPPK» вместо простого поднятия окна).
+_LAST_FOCUSED_HWND: int = 0
+
+# Системные оверлеи Windows 10/11 — пропускаются при обходе Z-порядка,
+# чтобы не принимать их за «чужое окно под LauncherPPK».
+_WINDOW_OVERLAY_PROCS = (
+    "textinputhost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "lockapp.exe",
+)
+
+
+def _is_window_topmost_behind_launcher(hwnd: int) -> bool:
+    """
+    Сборка 20: определяет, находится ли целевое окно сразу под LauncherPPK —
+    то есть является первым чужим видимым окном верхнего уровня в Z-порядке
+    (окно было активным прямо перед кликом по плитке LauncherPPK).
+
+    Дополнительно учитывает окно, выведенное на передний план последним
+    (_LAST_FOCUSED_HWND), и пропускает скрытые cloaked UWP-окна и системные
+    оверлеи Windows 10/11 при обходе Z-порядка.
+
+    Возвращает True, если окно сворачивать; False — если окно свёрнуто
+    (его надо развернуть), само активное (foreground) или под ним находится
+    другое чужое окно.
+    """
+    if not hwnd:
+        return False
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        # Окно свёрнуто — его надо развернуть, а не сворачивать.
+        if user32.IsIconic(hwnd):
+            return False
+        if hwnd == _LAST_FOCUSED_HWND or user32.GetForegroundWindow() == hwnd:
+            return True
+        # Обход Z-порядка сверху вниз (GW_HWNDNEXT = 2).
+        cur = user32.GetTopWindow(None)
+        while cur:
+            try:
+                # WS_EX_TOOLWINDOW (0x80) — всплывающие системные панели,
+                # тулбары и плавающие виджеты — пропускаем их.
+                ex_style = user32.GetWindowLongW(cur, -20)  # GWL_EXSTYLE
+                if ex_style & 0x00000080:
+                    cur = user32.GetWindow(cur, 2)
+                    continue
+                # Окна с пустыми/нулевыми размерами — невидимые технические
+                # окна, которые не должны мешать определению верхнего
+                # видимого окна пользователя.
+                rect = wintypes.RECT()
+                if user32.GetWindowRect(cur, ctypes.byref(rect)):
+                    if (
+                        rect.right - rect.left <= 0
+                        or rect.bottom - rect.top <= 0
+                    ):
+                        cur = user32.GetWindow(cur, 2)
+                        continue
+                # Пропускаем невидимые окна, окна с владельцем (GW_OWNER = 4),
+                # окна без заголовка и окна собственного процесса (сам
+                # LauncherPPK получил фокус в момент клика по плитке).
+                if (
+                    user32.IsWindowVisible(cur)
+                    and not user32.GetWindow(cur, 4)
+                    and user32.GetWindowTextLengthW(cur) > 0
+                ):
+                    # DWMWA_CLOAKED = 14: скрытое системное UWP-окно
+                    # Windows 10/11 — пропускаем его.
+                    cloaked = wintypes.DWORD(0)
+                    try:
+                        ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                            cur, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+                        )
+                    except Exception:
+                        cloaked.value = 0
+                    if cloaked.value == 0:
+                        pid = wintypes.DWORD(0)
+                        user32.GetWindowThreadProcessId(cur, ctypes.byref(pid))
+                        if pid.value != os.getpid():
+                            # Пропускаем системные оверлеи по имени процесса.
+                            proc_name = ""
+                            # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) —
+                            # доступный без повышения прав к процессам,
+                            # запущенным от админа.
+                            handle = kernel32.OpenProcess(0x1000, False, pid.value)
+                            if handle:
+                                try:
+                                    path_buf = ctypes.create_unicode_buffer(260)
+                                    path_size = wintypes.DWORD(260)
+                                    if kernel32.QueryFullProcessImageNameW(
+                                        handle, 0, path_buf, ctypes.byref(path_size)
+                                    ):
+                                        proc_name = os.path.basename(
+                                            path_buf.value
+                                        ).lower()
+                                finally:
+                                    kernel32.CloseHandle(handle)
+                            if proc_name not in _WINDOW_OVERLAY_PROCS:
+                                # Первое чужое видимое окно верхнего уровня.
+                                return cur == hwnd
+            except Exception:
+                pass
+            cur = user32.GetWindow(cur, 2)  # GW_HWNDNEXT
+        return False
+    except Exception:
+        return False
+
+
+def _toggle_or_bring_window(hwnd: int) -> bool:
+    """
+    Сборка 20: клик по плитке с уже запущенным процессом.
+
+    Если целевое окно находится сразу под LauncherPPK (первое чужое окно
+    в Z-порядке) или было выведено на передний план последним кликом
+    (_LAST_FOCUSED_HWND) — сворачивает его (SW_MINIMIZE = 6 + WM_SYSCOMMAND /
+    SC_MINIMIZE), чтобы пользователь вернулся к LauncherPPK. Иначе выводит
+    окно на передний план через _bring_window_to_front() и запоминает его.
+    Возвращает True при успехе обоих сценариев.
+    """
+    global _LAST_FOCUSED_HWND
+    if not hwnd:
+        return False
+    if _is_window_topmost_behind_launcher(hwnd):
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        # Системная команда сворачивания: надёжнее при ограничениях UIPI,
+        # работает даже для окон с повышенными правами UAC (обрабатывается
+        # потоком, владеющим окном). WM_SYSCOMMAND = 0x0112, SC_MINIMIZE = 0xF020.
+        user32.PostMessageW(hwnd, 0x0112, 0xF020, 0)
+        _LAST_FOCUSED_HWND = 0
+        return True
+    ok = _bring_window_to_front(hwnd)
+    if ok:
+        _LAST_FOCUSED_HWND = hwnd
+    return ok
+
+
 def _focus_existing_service_window(service_id: str, target: str) -> bool:
     """
     Сборка 17: ищет уже открытое окно встроенной системной службы и выводит
@@ -1467,29 +1974,9 @@ def _focus_existing_service_window(service_id: str, target: str) -> bool:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
 
-        # Служебные .msc snap-in: окна рисует mmc.exe, различаем по заголовку.
-        msc_keywords = {
-            "devmgmt": ("диспетчер устройств", "device manager"),
-            "services": ("службы", "services"),
-            "diskmgmt": ("управление дисками", "disk management"),
-            "eventvwr": ("просмотр событий", "event viewer"),
-            "taskschd": ("планировщик заданий", "task scheduler"),
-            "firewall": ("брандмауэр", "firewall"),
-        }
-        # Апплеты control: окно принадлежит explorer.exe / control.exe,
-        # различаем только по заголовку окна.
-        cpl_keywords = {
-            "control": ("панель управления", "control panel"),
-            "ncpa": ("сетевые подключения", "network connections"),
-            "appwiz": ("программы и компоненты", "programs and features"),
-            "powercfg": ("электропитание", "power options"),
-            "mmsys": ("звук", "sound"),
-            "sysdm": ("свойства системы", "system properties"),
-        }
-        exe_services = (
-            "taskmgr", "msinfo", "regedit", "msconfig", "cleanmgr",
-            "rstrui", "netplwiz", "winver", "resmon",
-        )
+        # Словари сопоставления вынесены на уровень модуля и общие с
+        # get_running_service_ids: _SERVICE_MSC_KEYWORDS,
+        # _SERVICE_CPL_KEYWORDS, _SERVICE_EXE_IDS.
         # Собираем (hwnd, proc_name, title) по всем видимым окнам верхнего уровня.
         windows: List[Tuple[int, str, str]] = []
         enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
@@ -1537,24 +2024,24 @@ def _focus_existing_service_window(service_id: str, target: str) -> bool:
         target_base = os.path.basename(target).lower()
         for hwnd, proc_name, title in windows:
             title_lower = title.lower()
-            if service_id in exe_services:
+            if service_id in _SERVICE_EXE_IDS:
                 if service_id == "resmon":
                     # Монитор ресурсов мог быть открыт из сводки производительности.
                     matched = proc_name in ("resmon.exe", "perfmon.exe")
                 else:
                     matched = bool(proc_name) and proc_name == target_base
-            elif service_id in msc_keywords:
-                keywords = msc_keywords[service_id]
+            elif service_id in _SERVICE_MSC_KEYWORDS:
+                keywords = _SERVICE_MSC_KEYWORDS[service_id]
                 matched = (
                     proc_name == "mmc.exe"
                     and any(key in title_lower for key in keywords)
                 )
-            elif service_id in cpl_keywords:
-                keywords = cpl_keywords[service_id]
+            elif service_id in _SERVICE_CPL_KEYWORDS:
+                keywords = _SERVICE_CPL_KEYWORDS[service_id]
                 matched = any(key in title_lower for key in keywords)
             else:
                 matched = False
-            if matched and _bring_window_to_front(hwnd):
+            if matched and _toggle_or_bring_window(hwnd):
                 return True
         return False
     except Exception:
@@ -1608,6 +2095,16 @@ def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
             return False, "Не указан путь к программе или файлу."
         args = str(slot.get("args", "")).strip()
         run_admin = bool(slot.get("admin", False))
+        # Сборка 20: при обычном открытии программы (без спец-аргументов)
+        # сначала ищем уже запущенный её процесс — независимо от способа
+        # запуска (через LauncherPPK или вручную пользователем) — и выводим
+        # окно на передний план, чтобы не плодить дубликаты.
+        if not args:
+            exe_names = resolve_slot_process_names(slot)
+            if exe_names and _focus_existing_app_window(
+                exe_names, target.strip().strip('"').strip("'")
+            ):
+                return True, ""
         return _execute_command(target, args, run_admin)
 
     return False, "Неподдерживаемый тип назначения."

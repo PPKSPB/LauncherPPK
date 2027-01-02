@@ -33,11 +33,12 @@ LauncherPPK v19 — главный модуль приложения (main_v19.p
 import os
 import random
 import sys
+import time
 import tkinter as tk
 import webbrowser
 from tkinter import filedialog
 from tkinter import font as tkfont
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core_v19 import (
     APP_DIR,
@@ -72,6 +73,8 @@ from core_v19 import (
     extract_native_icon,
     format_hotkey,
     get_assigned_service_ids,
+    get_running_process_names,
+    get_running_service_ids,
     get_service_description,
     get_service_name,
     get_slot_icon_key,
@@ -88,6 +91,7 @@ from core_v19 import (
     release_single_instance,
     reorder_slots,
     resize_slots,
+    resolve_slot_process_names,
     restore_default_localization,
     save_config,
     set_windows_autostart,
@@ -255,6 +259,91 @@ def _layout_button_label(
     return _ellipsize_text(text, font_obj, avail_width), False
 
 
+# Модульный кэш 9x9-иконок индикатора (ключ: (state, bg_hex)),
+# чтобы не перерисовывать PhotoImage при каждом обновлении плитки.
+_LED_ICON_CACHE: Dict[Tuple[str, str], tk.PhotoImage] = {}
+# Ссылка на Tk-интерпретатор, для которого построен кэш: при пересоздании
+# корневого окна (например, в автотестах) кэш сбрасывается, иначе в новом
+# интерпретаторе использовались бы «мёртвые» PhotoImage из старого.
+_LED_ICON_ROOT: Optional[tk.Tk] = None
+
+
+def _build_led_icon(state: str, bg_hex: str) -> tk.PhotoImage:
+    """Программно отрисованный круглый светодиод 9x9 px с антиалиасингом.
+
+    state: "on" — горящий фирменный голубой (палитра VS Code),
+           "off" — выключенная тёмная стеклянная линза.
+    bg_hex: цвет фона кнопки — пиксели вне круга заполняются им, а на границе
+            круга смешиваются с ним (идеально гладкий край без «лесенок»).
+    Световой блик смещён на 1 пиксель к центру-led: пиксель (4,4),
+    мягкое рассеивание правее и ниже центра: пиксели (5,4), (4,5).
+    """
+    global _LED_ICON_ROOT
+    current_root = tk._default_root
+    if _LED_ICON_ROOT is not current_root:
+        _LED_ICON_CACHE.clear()
+        _LED_ICON_ROOT = current_root
+
+    key = (state, bg_hex)
+    cached = _LED_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    img = tk.PhotoImage(width=9, height=9)
+    cx, cy = 4.0, 4.0
+    r = 3.5  # диаметр ~7 px — чёткий, идеально ровный круг
+
+    hex_part = bg_hex.lstrip("#")
+    bg_r = int(hex_part[0:2], 16)
+    bg_g = int(hex_part[2:4], 16)
+    bg_b = int(hex_part[4:6], 16)
+
+    for y in range(9):
+        for x in range(9):
+            d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+            if d > r + 0.6:
+                # Прозрачный фон под текущее состояние кнопки.
+                img.put(bg_hex, (x, y))
+                continue
+
+            # Цвет тела светодиода.
+            if state == "on":
+                if d > r - 0.8:
+                    fr, fg, fb = 0, 122, 204       # край чуть темнее (#007ACC)
+                elif d < 1.8:
+                    fr, fg, fb = 77, 184, 255      # центр ярче (#4DB8FF)
+                else:
+                    fr, fg, fb = 31, 156, 240      # основной (#1F9CF0)
+                if (x, y) == (4, 4):
+                    fr, fg, fb = 255, 255, 255     # блик (#FFFFFF)
+                elif (x, y) in ((5, 4), (4, 5)):
+                    fr, fg, fb = 184, 226, 255     # мягкое свечение (#B8E2FF)
+            else:
+                if d > r - 0.8:
+                    fr, fg, fb = 70, 76, 86        # тонкий ободок (#464C56)
+                else:
+                    fr, fg, fb = 26, 29, 34        # тёмный корпус (#1A1D22)
+                if (x, y) == (4, 4):
+                    fr, fg, fb = 208, 215, 226     # блик (#D0D7E2)
+                elif (x, y) in ((5, 4), (4, 5)):
+                    fr, fg, fb = 110, 119, 133     # мягкое свечение (#6E7785)
+
+            # Антиалиасинг на границе круга: смешиваем цвет тела с фоном.
+            if d > r - 0.4:
+                alpha = max(0.0, min(1.0, (r + 0.6) - d))
+                fr = int(round(fr * alpha + bg_r * (1.0 - alpha)))
+                fg = int(round(fg * alpha + bg_g * (1.0 - alpha)))
+                fb = int(round(fb * alpha + bg_b * (1.0 - alpha)))
+
+            r_ = max(0, min(255, fr))
+            g_ = max(0, min(255, fg))
+            b_ = max(0, min(255, fb))
+            img.put(f"#{r_:02x}{g_:02x}{b_:02x}", (x, y))
+
+    _LED_ICON_CACHE[key] = img
+    return img
+
+
 class GridTile:
     """
     Прямоугольная кнопка сетки фиксированного размера (188x38 px внутри рамки 1 px)
@@ -317,7 +406,19 @@ class GridTile:
         # только у слотов с признаком admin=True (см. render())
         self.admin_lbl = tk.Label(self.inner, bd=0, cursor="hand2")
 
-        for widget in (self.inner, self.icon_lbl, self.text_lbl, self.admin_lbl):
+        # Сборка 20: компактный круглый индикатор запущенного процесса (9x9 px).
+        # Не пакуется через pack() — показывается через place() только при
+        # активном состоянии ("off"/"on"), чтобы не сдвигать иконку, текст и щит UAC.
+        # Состояние индикатора: "hidden" (скрыт), "off" (тёмная линза), "on" (голубой).
+        # Отрисовка — программный попиксельный PhotoImage со сглаживанием (_build_led_icon).
+        self._dot_state: str = "hidden"
+        self._dot_off_fill = "#9E9E9E"
+        self._dot_off_outline = "#868686"
+        self.running_dot = tk.Label(self.inner, bd=0, cursor="hand2")
+        self._dot_img_ref: Optional[tk.PhotoImage] = None
+        self._current_bg: str = "#FFFFFF"
+
+        for widget in (self.inner, self.icon_lbl, self.text_lbl, self.admin_lbl, self.running_dot):
             widget.bind("<Enter>", self._on_enter)
             widget.bind("<Leave>", self._on_leave)
             widget.bind("<ButtonPress-1>", self._on_press)
@@ -334,6 +435,7 @@ class GridTile:
             self.icon_lbl,
             self.text_lbl,
             self.admin_lbl,
+            self.running_dot,
         )
         for widget in self._hover_widgets:
             widget.bind("<Enter>", self._on_hover_enter, add="+")
@@ -348,6 +450,7 @@ class GridTile:
         unavailable: bool = False,
         localization: Optional[Any] = None,
         admin_icon: Optional[tk.PhotoImage] = None,
+        indicator_state: str = "hidden",
     ) -> None:
         """
         Обновляет внешний вид плитки под текущий слот и тему.
@@ -407,6 +510,53 @@ class GridTile:
 
         self._apply_bg(self._bg_hover if self._hovered else self._bg_normal)
 
+        # Подбор цвета выключенного светодиода по яркости фона кнопки:
+        # на тёмных темах точка светлее, на светлых — крупнее темнее.
+        try:
+            bg_hex = str(theme["btn_bg"]).lstrip("#")
+            _r = int(bg_hex[0:2], 16)
+            _g = int(bg_hex[2:4], 16)
+            _b = int(bg_hex[4:6], 16)
+            if (_r * 299 + _g * 587 + _b * 114) / 1000 < 128:
+                self._dot_off_fill, self._dot_off_outline = "#4A4A4A", "#5E5E5E"
+            else:
+                self._dot_off_fill, self._dot_off_outline = "#9E9E9E", "#868686"
+        except Exception:
+            self._dot_off_fill, self._dot_off_outline = "#9E9E9E", "#868686"
+
+        self.set_indicator_state(indicator_state)
+
+    def _refresh_dot_image(self) -> None:
+        """Перерисовывает 9x9-иконку светодиода под текущее состояние и фон.
+
+        Ничего не делает, пока индикатор скрыт: PhotoImage создаётся лениво,
+        только когда плитка реально показывает светодиод.
+        """
+        if self._dot_state == "hidden":
+            return
+        img = _build_led_icon(self._dot_state, self._current_bg)
+        self._dot_img_ref = img
+        self.running_dot.configure(image=img, bg=self._current_bg)
+
+    def set_indicator_state(self, state: str) -> None:
+        """Сборка 20: задаёт состояние индикатора плитки ("hidden"/"off"/"on").
+
+        Индикатор размещается через place() поверх внутреннего кадра, поэтому
+        не сдвигает иконку, текст и щит UAC. "hidden" — индикатор полностью
+        скрыт, "off" — выключенная тёмная стеклянная линза, "on" — горящий
+        фирменный голубой (VS Code) светодиод с попиксельным сглаживанием.
+        """
+        if state == "hidden":
+            self.running_dot.place_forget()
+            self._dot_state = "hidden"
+            self.running_dot.configure(image="")
+            self._dot_img_ref = None
+            return
+        self._dot_state = state
+        self._refresh_dot_image()
+        if not self.running_dot.winfo_manager():
+            self.running_dot.place(relx=1.0, rely=0.0, anchor="ne", x=-4, y=4)
+
     @staticmethod
     def _truncate_label(text: str, max_chars: int = 23) -> str:
         if len(text) <= max_chars:
@@ -418,6 +568,11 @@ class GridTile:
         self.icon_lbl.configure(bg=color)
         self.text_lbl.configure(bg=color)
         self.admin_lbl.configure(bg=color)
+        self._current_bg = color
+        self.running_dot.configure(bg=color)
+        # Сглаженные края светодиода смешаны с фоном кнопки — перерисовываем
+        # иконку, чтобы круг идеально сливался с обычным фоном, hover и нажатием.
+        self._refresh_dot_image()
 
     def _on_enter(self, _event: tk.Event) -> None:
         self._hovered = True
@@ -567,9 +722,24 @@ class LauncherApp:
             self.tr("tray.open"), self.tr("tray.exit")
         )
 
+        # Сборка 20: состояние индикаторов запущенных процессов на плитках.
+        # Атрибуты создаются до _apply_theme(), который вызывает _refresh_tiles()
+        # и, в свою очередь, _update_running_indicators().
+        self._proc_poll_id: Optional[str] = None
+        # Сборка 20: состояние индикаторов плиток ("hidden"/"off"/"on")
+        # и кэш признаков недоступных слотов из _compute_grid_metrics().
+        self._tile_indicator_states: Dict[int, str] = {}
+        self._last_unavailable_flags: List[bool] = []
+        # Антидребезг: время последнего запуска по индексу плитки.
+        self._last_tile_launch_ts: Dict[int, float] = {}
+
         self._build_layout()
         self._rebuild_grid()
         self._apply_theme()
+
+        # Сборка 20: первый опрос запущенных процессов и запуск планировщика
+        self._update_running_indicators()
+        self._schedule_process_poll()
 
         # Первоначальная подгонка окна под текущую сетку (сброс старого размера)
         self._fit_window_to_grid()
@@ -1160,6 +1330,8 @@ class LauncherApp:
         metrics = self._compute_grid_metrics()
         texts = metrics["texts"]
         unavailable_flags = metrics["unavailable"]
+        # Сборка 20: кэш признаков недоступности для _update_running_indicators().
+        self._last_unavailable_flags = list(unavailable_flags)
         for idx, tile in enumerate(self.tiles):
             slot = slots[idx] if idx < len(slots) else make_empty_slot()
             is_empty = not isinstance(slot, dict) or slot.get("kind", KIND_EMPTY) == KIND_EMPTY
@@ -1177,7 +1349,67 @@ class LauncherApp:
             }
             tile.render(slot, t, icon_img, layout, unavailable=unavailable,
                         localization=self.localization,
-                        admin_icon=self._uac_shield_icon)
+                        admin_icon=self._uac_shield_icon,
+                        indicator_state=self._tile_indicator_states.get(idx, "hidden"))
+        self._update_running_indicators()
+
+    # ==================== Индикаторы запущенных процессов (сборка 20) ====================
+
+    def _update_running_indicators(self) -> None:
+        """Обновляет точки-индикаторы запущенных процессов на плитках.
+
+        Для KIND_FILE сравнивает процессы слота
+        (core_v19.resolve_slot_process_names) со снимком запущенных
+        процессов Windows (core_v19.get_running_process_names); для
+        KIND_SERVICE — со множеством активных служб
+        (core_v19.get_running_service_ids). Состояния: "hidden" (скрыт),
+        "off" (серый), "on" (голубой). Плитки обновляются только при
+        изменении состояния.
+        """
+        running_procs = get_running_process_names()
+        running_services = get_running_service_ids(running_procs)
+        slots = self.config["slots"]
+        flags = self._last_unavailable_flags
+        for idx, tile in enumerate(self.tiles):
+            slot = slots[idx] if idx < len(slots) else make_empty_slot()
+            kind = slot.get("kind", KIND_EMPTY) if isinstance(slot, dict) else KIND_EMPTY
+            unavail = bool(flags[idx]) if idx < len(flags) else False
+            if unavail or kind not in (KIND_FILE, KIND_SERVICE):
+                state = "hidden"
+            elif kind == KIND_FILE:
+                procs = resolve_slot_process_names(slot)
+                if not procs:
+                    state = "hidden"
+                else:
+                    state = "on" if bool(procs & running_procs) else "off"
+            else:
+                # KIND_SERVICE: «поиск» не имеет собственного окна — скрыт.
+                sid = str(slot.get("service_id", ""))
+                state = "hidden" if sid == "search" else ("on" if sid in running_services else "off")
+            if self._tile_indicator_states.get(idx) != state:
+                self._tile_indicator_states[idx] = state
+                tile.set_indicator_state(state)
+
+    def _schedule_process_poll(self) -> None:
+        """Планирует следующий опрос запущенных процессов (раз в 1500 мс)."""
+        self._proc_poll_id = self.root.after(1500, self._poll_running_processes)
+
+    def _poll_running_processes(self) -> None:
+        """Неблокирующий опрос: обновляет индикаторы только у видимого окна.
+
+        Для свёрнутого или скрытого (в трее) окна опрос процессов пропускается,
+        чтобы не тратить CPU; планировщик запускается в любом случае.
+        """
+        self._proc_poll_id = None
+        try:
+            visible = bool(self.root.winfo_viewable())
+            state = self.root.state()
+        except tk.TclError:
+            visible = False
+            state = "withdrawn"
+        if visible and state not in ("iconic", "withdrawn"):
+            self._update_running_indicators()
+        self._schedule_process_poll()
 
     def _on_tile_hover(self, index: Optional[int]) -> None:
         """
@@ -1314,6 +1546,8 @@ class LauncherApp:
         self.root.focus_force()
         # Убираем иконку из трея, чтобы не дублировать окно на панели задач
         self.tray.hide()
+        # Сборка 20: мгновенное обновление точек запущенных процессов при показе окна
+        self._update_running_indicators()
         # Сборка 13.004: возобновление бегущей строки подсказок
         # (дублирующая привязка <Map> защищена от повторного планирования)
         self._resume_or_restart_hints()
@@ -1326,6 +1560,13 @@ class LauncherApp:
         """Полный выход: сохранить позицию, уничтожить иконку трея, закрыть окно."""
         # Сборка 13.004: гарантированная отмена всех таймеров подсказок
         self._stop_hints()
+        # Сборка 20: отмена таймера опроса запущенных процессов
+        if self._proc_poll_id is not None:
+            try:
+                self.root.after_cancel(self._proc_poll_id)
+            except Exception:
+                pass
+            self._proc_poll_id = None
         self._save_window_pos()
         # Сборка 13.005: остановка опроса события активации и освобождение
         # ресурсов Single Instance (событие + мьютекс)
@@ -1740,6 +1981,8 @@ class LauncherApp:
         """Восстановление окна (из свёрнутого состояния или из трея):
         возобновление прокрутки подсказки или планирование следующей."""
         self._resume_or_restart_hints()
+        # Сборка 20: мгновенное обновление точек запущенных процессов при показе окна
+        self._update_running_indicators()
 
     # ==================== Чекбоксы подменю «Windows» ====================
 
@@ -2025,6 +2268,13 @@ class LauncherApp:
             self._open_assign_dialog(index, initial_slot=None)
             return
 
+        # Антидребезг: игнорируем случайный двойной клик по плитке.
+        # Для URL-слотов порог выше — браузер может открываться медленно.
+        cooldown = 1.5 if slot.get("kind") == KIND_URL else 0.7
+        now = time.monotonic()
+        if now - self._last_tile_launch_ts.get(index, 0.0) < cooldown:
+            return
+
         # Сборка 12.002: недоступный локальный путь — не запускаем, а
         # предлагаем исправить назначение через диалог подтверждения.
         if slot.get("kind") == KIND_FILE and not is_slot_target_available(slot):
@@ -2072,7 +2322,15 @@ class LauncherApp:
                 self._refresh_tiles()
                 return
 
+        # Фиксируем время запуска для антидребезга.
+        self._last_tile_launch_ts[index] = now
         ok, err_msg = launch_slot(slot)
+        if ok:
+            # Сборка 20: обновление индикаторов после успешного запуска —
+            # первичное через 500 мс и контрольное через 1400 мс
+            # (медленно стартующие процессы могут появиться позже).
+            self.root.after(500, self._update_running_indicators)
+            self.root.after(1400, self._update_running_indicators)
         if not ok and err_msg:
             # Сборка 12.007: темизированный диалог вместо системного messagebox
             show_message_dialog(
