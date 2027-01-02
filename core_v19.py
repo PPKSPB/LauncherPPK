@@ -1407,23 +1407,27 @@ def validate_launch_args(args: str) -> Tuple[bool, str]:
     return True, ""
 
 
-# Сборка 20: кэш путей к .exe из ярлыков .lnk (ключ: (путь, mtime файла)).
-_LNK_EXE_CACHE: Dict[Tuple[str, float], str] = {}
+# Сборка 21: кэш целей ярлыков .lnk (ключ: (путь, mtime файла)).
+_LNK_TARGET_CACHE: Dict[Tuple[str, float], str] = {}
+
+# Расширения целевых файлов ярлыка, распознаваемых при извлечении цели.
+_LNK_TARGET_EXTS = (".exe", ".bat", ".cmd")
 
 
-def _extract_exe_from_lnk(lnk_path: str) -> str:
+def _extract_target_from_lnk(lnk_path: str) -> str:
     """
-    Сборка 20: читает бинарное содержимое ярлыка .lnk и извлекает из
-    ASCII / UTF-16LE строк путь к целевому .exe-файлу. Результат кэшируется
-    по (путь, mtime). Возвращает имя исполняемого файла в нижнем регистре
-    (os.path.basename), если оно оканчивается на '.exe', иначе ''.
+    Сборка 21: читает бинарное содержимое ярлыка .lnk и извлекает из
+    ASCII / UTF-16LE строк путь к целевому файлу .exe / .bat / .cmd.
+    В приоритете полный путь с буквой диска или UNC-путь, иначе имя файла.
+    Результат кэшируется по (путь, mtime). Возвращает os.path.basename(...)
+    в нижнем регистре ('' — если цель не распознана).
     """
     cache_key = None
     try:
         mtime = os.stat(lnk_path).st_mtime
         cache_key = (lnk_path, mtime)
-        if cache_key in _LNK_EXE_CACHE:
-            return _LNK_EXE_CACHE[cache_key]
+        if cache_key in _LNK_TARGET_CACHE:
+            return _LNK_TARGET_CACHE[cache_key]
     except OSError:
         cache_key = None
     result = ""
@@ -1437,21 +1441,47 @@ def _extract_exe_from_lnk(lnk_path: str) -> str:
         # UTF-16LE-строки (печатный символ + нулевой байт подряд).
         for match in re.findall(rb"(?:[\x20-\x7e]\x00){4,}", data):
             candidates.add(match.decode("utf-16-le", "ignore"))
+        full_path_hit = ""
+        fallback = ""
         for text in candidates:
             name = text.strip().strip('"').strip("'")
             if "\\" not in name and "/" not in name:
-                # Оставляем только полные пути — одиночные имена без каталога
-                # в .lnk обычно не являются целевым исполняемым файлом.
+                # Одиночные имена без каталога — только резервный вариант.
+                base = name.lower()
+                if base.endswith(_LNK_TARGET_EXTS) and not fallback:
+                    fallback = base
                 continue
-            base = os.path.basename(name.replace("/", "\\"))
-            if base.lower().endswith(".exe"):
-                result = base.lower()
+            base = os.path.basename(name.replace("/", "\\")).lower()
+            if not base.endswith(_LNK_TARGET_EXTS):
+                continue
+            # Приоритет: полный путь с буквой диска или UNC-путь.
+            if (
+                re.match(r"^[A-Za-z]:\\", name)
+                or name.startswith("\\\\")
+                or name.startswith("//")
+            ):
+                full_path_hit = base
                 break
+            if not fallback:
+                fallback = base
+        result = full_path_hit or fallback
     except OSError:
         result = ""
     if cache_key is not None:
-        _LNK_EXE_CACHE[cache_key] = result
+        _LNK_TARGET_CACHE[cache_key] = result
     return result
+
+
+def _extract_exe_from_lnk(lnk_path: str) -> str:
+    """
+    Сборка 20 (обёртка для обратной совместимости): возвращает имя цели
+    ярлыка .lnk в нижнем регистре, если оно оканчивается на '.exe',
+    иначе ''. Основная логика извлечения — в _extract_target_from_lnk().
+    """
+    target = _extract_target_from_lnk(lnk_path)
+    if target.endswith(".exe"):
+        return target
+    return ""
 
 
 def resolve_slot_process_names(slot: Dict[str, Any]) -> Set[str]:
@@ -1507,6 +1537,211 @@ def resolve_slot_process_names(slot: Dict[str, Any]) -> Set[str]:
             return {"resmon.exe", "perfmon.exe"}
         return {os.path.basename(str(svc.get("cmd", ""))).lower()}
     return set()
+
+
+def resolve_slot_script_tokens(slot: Dict[str, Any]) -> Set[str]:
+    """
+    Сборка 21: возвращает множество текстовых токенов скрипта для слота
+    кнопки, если он назначен на пакетный файл (.bat / .cmd) или на ярлык
+    .lnk с такой целью. Токены нужны для сопоставления с заголовками
+    открытых консольных окон (get_running_script_tokens /
+    _find_script_console_window).
+
+    Для kind == KIND_FILE очищает target от кавычек и раскрывает переменные
+    среды (os.path.expandvars); если цель — ярлык .lnk, берёт имя цели
+    через _extract_target_from_lnk(), иначе os.path.basename(target).
+    Если итоговое имя оканчивается на .bat или .cmd, возвращает
+    {stem, base_name} (например, {"start-monitor", "start-monitor.bat"}),
+    иначе пустое множество.
+    """
+    kind = slot.get("kind", KIND_EMPTY)
+    if kind != KIND_FILE:
+        return set()
+    target = str(slot.get("target", "")).strip()
+    target = target.strip('"').strip("'")
+    target = os.path.expandvars(target)
+    if not target:
+        return set()
+    target_lower = target.lower()
+    if target_lower.endswith(".lnk"):
+        base_name = _extract_target_from_lnk(target)
+    else:
+        base_name = os.path.basename(target).lower()
+    if not base_name.endswith((".bat", ".cmd")):
+        return set()
+    stem = os.path.splitext(base_name)[0].strip().lower()
+    if len(stem) >= 2:
+        return {stem, base_name}
+    return set()
+
+
+# Сборка 21: процессы-хосты консольных окон Windows 10/11 (cmd, conhost,
+# Windows Terminal, PowerShell / pwsh) — по ним распознаются окна скриптов.
+_CONSOLE_HOST_PROCS = (
+    "cmd.exe", "conhost.exe", "windowsterminal.exe",
+    "powershell.exe", "pwsh.exe",
+)
+# Классы консольных окон: классический ConsoleWindowClass и хост Windows Terminal.
+_CONSOLE_WINDOW_CLASSES = (
+    "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS",
+)
+
+
+def _collect_console_window_info(
+    hwnd: int, user32, kernel32, wintypes_mod
+) -> Tuple[str, str]:
+    """
+    Сборка 21: возвращает (proc_name, class_name) окна верхнего уровня.
+    proc_name — имя процесса через OpenProcess +
+    QueryFullProcessImageNameW (PROCESS_QUERY_LIMITED_INFORMATION 0x1000),
+    class_name — класс окна через GetClassNameW. При ошибке поля пустые.
+    """
+    proc_name = ""
+    class_name = ""
+    try:
+        pid = wintypes_mod.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            handle = kernel32.OpenProcess(0x1000, False, pid.value)
+            if handle:
+                try:
+                    path_buf = ctypes.create_unicode_buffer(260)
+                    path_size = wintypes_mod.DWORD(260)
+                    if kernel32.QueryFullProcessImageNameW(
+                        handle, 0, path_buf, ctypes.byref(path_size)
+                    ):
+                        proc_name = os.path.basename(path_buf.value).lower()
+                finally:
+                    kernel32.CloseHandle(handle)
+        class_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_buf, 256)
+        class_name = class_buf.value
+    except Exception:
+        pass
+    return proc_name, class_name
+
+
+def get_running_script_tokens() -> Set[str]:
+    """
+    Сборка 21: собирает заголовки (в нижнем регистре) всех видимых открытых
+    консольных окон Windows верхнего уровня. Окно считается консольным, если
+    принадлежит процессу из _CONSOLE_HOST_PROCS или имеет класс
+    ConsoleWindowClass / CASCADIA_HOSTING_WINDOW_CLASS. На других ОС или при
+    ошибке возвращает пустое множество.
+    """
+    if os.name != "nt":
+        return set()
+    titles: Set[str] = set()
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        enum_proc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def _enum_proc(hwnd: int, lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                if user32.GetWindow(hwnd, 4):
+                    return True
+                if user32.GetWindowTextLengthW(hwnd) == 0:
+                    return True
+                proc_name, class_name = _collect_console_window_info(
+                    hwnd, user32, kernel32, wintypes
+                )
+                is_console = (
+                    proc_name in _CONSOLE_HOST_PROCS
+                    or class_name in _CONSOLE_WINDOW_CLASSES
+                )
+                if is_console:
+                    title_buf = ctypes.create_unicode_buffer(512)
+                    user32.GetWindowTextW(hwnd, title_buf, 512)
+                    title = title_buf.value.strip().lower()
+                    if title:
+                        titles.add(title)
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+    except Exception:
+        return set()
+    return titles
+
+
+def is_script_window_running(
+    tokens: Set[str], console_titles: List[str]
+) -> bool:
+    """
+    Сборка 21: проверяет, что хотя бы один токен скрипта встречается
+    в заголовке одного из активных консольных окон (см.
+    get_running_script_tokens). Возвращает True / False.
+    """
+    if not tokens or not console_titles:
+        return False
+    for token in tokens:
+        for title in console_titles:
+            if token in title:
+                return True
+    return False
+
+
+def _find_script_console_window(tokens: Set[str]) -> int:
+    """
+    Сборка 21: ищет видимое консольное окно верхнего уровня (процесс из
+    _CONSOLE_HOST_PROCS либо класс ConsoleWindowClass /
+    CASCADIA_HOSTING_WINDOW_CLASS), заголовок которого содержит один из
+    токенов скрипта. Возвращает HWND найденного окна либо 0.
+    """
+    if os.name != "nt" or not tokens:
+        return 0
+    found_hwnd = 0
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        enum_proc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def _enum_proc(hwnd: int, lparam: int) -> bool:
+            nonlocal found_hwnd
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                # Пропускаем окна-спутники с окном-владельцем (GW_OWNER = 4).
+                if user32.GetWindow(hwnd, 4):
+                    return True
+                if user32.GetWindowTextLengthW(hwnd) == 0:
+                    return True
+                proc_name, class_name = _collect_console_window_info(
+                    hwnd, user32, kernel32, wintypes
+                )
+                is_console = (
+                    proc_name in _CONSOLE_HOST_PROCS
+                    or class_name in _CONSOLE_WINDOW_CLASSES
+                )
+                if not is_console:
+                    return True
+                title_buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, title_buf, 512)
+                title = title_buf.value.strip().lower()
+                if title and any(tok in title for tok in tokens):
+                    found_hwnd = hwnd
+                    return False  # Останавливаем обход — окно найдено.
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_enum_proc), 0)
+    except Exception:
+        return 0
+    return found_hwnd
 
 
 # Служебные .msc snap-in: окна рисует mmc.exe, различаем по заголовку.
@@ -1690,7 +1925,11 @@ def get_running_service_ids(running_procs: Optional[Set[str]] = None) -> Set[str
     return active
 
 
-def _focus_existing_app_window(exe_names: Set[str], target_path: str = "") -> bool:
+def _focus_existing_app_window(
+    exe_names: Set[str],
+    target_path: str = "",
+    script_tokens: Optional[Set[str]] = None,
+) -> bool:
     """
     Сборка 20: по аналогии с _focus_existing_service_window ищет уже открытое
     окно приложения для kind == KIND_FILE и выводит его на передний план
@@ -1699,7 +1938,9 @@ def _focus_existing_app_window(exe_names: Set[str], target_path: str = "") -> bo
     QueryFullProcessImageNameW и сопоставляет его с exe_names. Если target_path
     указывает на существующий .exe, сначала предпочитает точное совпадение
     полного пути, при его отсутствии фоллбэчит на совпадение по имени
-    процесса. Возвращает True, если окно найдено и выведено на передний план.
+    процесса. Сборка 21: если окно процесса не найдено и переданы токены
+    скрипта (script_tokens), ищет открытое консольное окно по заголовку.
+    Возвращает True, если окно найдено и выведено на передний план.
     """
     if os.name != "nt" or not exe_names:
         return False
@@ -1767,6 +2008,12 @@ def _focus_existing_app_window(exe_names: Set[str], target_path: str = "") -> bo
             if os.path.basename(full_path).lower() in exe_names:
                 if _toggle_or_bring_window(hwnd):
                     return True
+        # Сборка 21: скрипты .bat / .cmd рисуют окно в консоли — если окно
+        # процесса не найдено, ищем консольное окно по токенам скрипта.
+        if script_tokens:
+            script_hwnd = _find_script_console_window(script_tokens)
+            if script_hwnd and _toggle_or_bring_window(script_hwnd):
+                return True
         return False
     except Exception:
         return False
@@ -2101,10 +2348,20 @@ def launch_slot(slot: Dict[str, Any]) -> Tuple[bool, str]:
         # окно на передний план, чтобы не плодить дубликаты.
         if not args:
             exe_names = resolve_slot_process_names(slot)
+            # Сборка 21: токены скриптов (.bat / .cmd) для сопоставления
+            # с заголовками открытых консольных окон.
+            script_tokens = resolve_slot_script_tokens(slot)
             if exe_names and _focus_existing_app_window(
-                exe_names, target.strip().strip('"').strip("'")
+                exe_names, target.strip().strip('"').strip("'"),
+                script_tokens=script_tokens,
             ):
                 return True, ""
+            # Сборка 21: для скриптов .bat / .cmd имя процесса окна — cmd.exe
+            # / conhost.exe, поэтому дубликат ищется по заголовку консоли.
+            if script_tokens:
+                script_hwnd = _find_script_console_window(script_tokens)
+                if script_hwnd and _toggle_or_bring_window(script_hwnd):
+                    return True, ""
         return _execute_command(target, args, run_admin)
 
     return False, "Неподдерживаемый тип назначения."

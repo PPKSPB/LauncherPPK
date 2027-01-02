@@ -74,6 +74,7 @@ from core_v19 import (
     format_hotkey,
     get_assigned_service_ids,
     get_running_process_names,
+    get_running_script_tokens,
     get_running_service_ids,
     get_service_description,
     get_service_name,
@@ -84,6 +85,7 @@ from core_v19 import (
     launch_slot,
     load_config,
     is_default_service_label,
+    is_script_window_running,
     is_slot_target_available,
     is_unc_path,
     check_unc_path_available,
@@ -92,6 +94,7 @@ from core_v19 import (
     reorder_slots,
     resize_slots,
     resolve_slot_process_names,
+    resolve_slot_script_tokens,
     restore_default_localization,
     save_config,
     set_windows_autostart,
@@ -1370,14 +1373,17 @@ class LauncherApp:
 
         Для KIND_FILE сравнивает процессы слота
         (core_v19.resolve_slot_process_names) со снимком запущенных
-        процессов Windows (core_v19.get_running_process_names); для
-        KIND_SERVICE — со множеством активных служб
+        процессов Windows (core_v19.get_running_process_names); для скриптов
+        .bat / .cmd (и ярлыков .lnk на них) — по заголовкам открытых
+        консольных окон (core_v19.get_running_script_tokens /
+        is_script_window_running); для KIND_SERVICE — со множеством активных служб
         (core_v19.get_running_service_ids). Состояния: "hidden" (скрыт),
         "off" (серый), "on" (голубой). Плитки обновляются только при
         изменении состояния.
         """
         running_procs = get_running_process_names()
         running_services = get_running_service_ids(running_procs)
+        console_titles = get_running_script_tokens()
         slots = self.config["slots"]
         flags = self._last_unavailable_flags
         for idx, tile in enumerate(self.tiles):
@@ -1388,10 +1394,14 @@ class LauncherApp:
                 state = "hidden"
             elif kind == KIND_FILE:
                 procs = resolve_slot_process_names(slot)
-                if not procs:
-                    state = "hidden"
-                else:
+                if procs:
                     state = "on" if bool(procs & running_procs) else "off"
+                else:
+                    script_tokens = resolve_slot_script_tokens(slot)
+                    if script_tokens:
+                        state = "on" if is_script_window_running(script_tokens, console_titles) else "off"
+                    else:
+                        state = "hidden"
             else:
                 # KIND_SERVICE: «поиск» не имеет собственного окна — скрыт.
                 sid = str(slot.get("service_id", ""))
