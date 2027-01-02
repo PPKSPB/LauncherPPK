@@ -1,4 +1,4 @@
-# ARCHITECTURE.md — Архитектура проекта LauncherPPK (актуально на v19 / 1.0.0-beta.7)
+# ARCHITECTURE.md — Архитектура проекта LauncherPPK (актуально на v19 / финальный релиз 1.0.0)
 
 Краткая карта модулей, слоёв зависимостей и контрактов данных. Используется ИИ-агентами и супервизором для быстрой навигации по коду.
 
@@ -25,7 +25,8 @@
   * Константы и версии (`APP_VERSION`, `BUILD_DATE`, пути `BASE_DIR`, `DATA_DIR`, кэш иконки `%LOCALAPPDATA%\LauncherPPK\launcher.ico`).
   * Интеграция с Windows через `ctypes` и `winreg`: запуск `.exe` с разделением консольных/GUI-приложений по PE-заголовку (`_is_console_exe`), очистка окружения PyInstaller (`_build_clean_env`), запуск ярлыков `.lnk` через `ShellExecuteW`, запуск 25 встроенных служб через `explorer.exe`, автопереключение фокуса на уже открытые окна служб (`_focus_existing_service_window`, `_bring_window_to_front`), управление автозапуском в реестре (`set_windows_autostart`), системный трей (`Shell_NotifyIconW`), защита Single Instance (`CreateMutexW`) и глобальная горячая клавиша (`GlobalHotkeyListener`: `RegisterHotKey` / `UnregisterHotKey` через `ctypes` в daemon-потоке с опросом очереди `PeekMessageW`, мгновенная проверка занятости комбинации `test_hotkey_available()`).
   * Темизация `Forest-ttk-theme`: словарь палитр `THEMES` (`windows` / `forest-light`, `day` / `forest-day`, `night` / `forest-dark`, включая ключи `ttk_theme`, `icon_accent`, `fg_disabled`, `popup_bg`, `border`) и функция `apply_ttk_theme()`.
-  * Локализация: `LocalizationManager` (встроенные словари `ru` / `en`, поддержка до 16 языков, автовосстановление ключей).
+  * Локализация: `LocalizationManager` (встроенные словари `ru` / `en`, поддержка до 16 языков, автовосстановление ключей); аккуратная автосинхронизация новых встроенных ключей в существующем пользовательском `localization.json` — `_merge_missing_builtin_keys()` дописывает только отсутствующие ключи `BUILTIN_LOCALIZATIONS`, значения пользовательских переводов никогда не перезаписываются (покрыто автотестом `test_localization_auto_sync_new_keys`).
+  * Детекция запущенных программ и служб (финальный релиз 1.0.0): `get_running_process_names()` — снимок процессов Windows через `CreateToolhelp32Snapshot` / `Process32FirstW` / `Process32NextW`; `_focus_existing_app_window()` — поиск уже открытого окна пользовательской программы (`.exe` / `.lnk`); `_toggle_or_bring_window()` — вывод открытого окна на передний план либо сворачивание по клику на плитку.
   * Графика и ресурсы: генерация 3-цветного щита UAC, извлечение и рендеринг нативных иконок Windows (`native:`) и программных иконок 18x18.
   * Работа с JSON-конфигами (атомарное сохранение, резервное копирование, импорт/экспорт).
 
@@ -37,6 +38,8 @@
 
 * **`main_v19.py` (Уровень UI, точка входа):**
   * Главный класс `LauncherApp`: сетка плиток `2x2..5x5` (`GridTile`), Drag-and-Drop перестановка кнопок с плавающей плашкой, кэш иконок с учётом `icon_accent` активной темы, бегущая строка подсказок (status bar).
+  * Индикаторы запущенных программ и системных служб (финальный релиз 1.0.0): круглый светодиод 9x9 px с антиалиасингом (`_build_led_icon`, состояния `hidden` / `off` / `on`), метод `GridTile.set_indicator_state()`, отложенный неблокирующий опрос процессов (`_schedule_process_poll` / `_poll_running_processes`, раз в 1500 мс, пропускается для свёрнутого окна), антидребезг кликов по плитке (`_last_tile_launch_ts`, порог 0.7 с / 1.5 с для URL).
+  * Оптимизация скорости открытия и перерисовки сетки `2x2..5x5`: фильтр событий `<Map>` / `<Unmap>` корневого окна (игнорируются события 130+ дочерних плиток), пакетная запись пикселей `PhotoImage.put` одной строкой вместо 81 вызова, отложенный опрос процессов; бенчмарк `test_grid_switch_speed_2x2_5x5` (`<= 150.0 мс`).
   * Меню настроек — нативный `tk.Menu` (возврат к поведению `v1.0.0-beta.5`, коммит `4b65005`): кнопка `tk.Menubutton` «Настройки ▾» (`options_btn`) с меню `tk.Menu(..., tearoff=0)` (`options_menu`). Каскадные подменю строятся методом `_build_options_menu()` и пересобираются на активном языке при смене языка без перезапуска: `grid_menu` («Размер сетки», радиокнопки), `theme_menu` («Тема оформления», радиокнопки), `windows_menu` («Windows»: трей, позиция окна, автозапуск, чекбоксы), `language_menu` («Язык», радиокнопки + «Добавить свой…»); далее разделители и пункты «Экспорт/Импорт», «О программе», «Выход». Состояния пунктов хранятся в `tk.StringVar`/`tk.BooleanVar`, создаются один раз и переживают перестроение.
   * Контекстное меню плитки — `tk.Menu(..., tearoff=0)` (`context_menu`): для назначенной кнопки ПКМ наполняется заново («Об этой службе» для встроенных служб + разделитель, «Изменить назначение…», разделитель, «Сбросить назначение…») и открывается через `tk_popup()` с `grab_release()` в `finally`.
   * Темизация меню: цвета `popup_bg` / `fg` / активного пункта и выделение применяются в `_apply_theme()` методом `menu.configure()` ко всем меню (`options_menu`, `grid_menu`, `theme_menu`, `windows_menu`, `language_menu`, `context_menu`) в едином цикле.
@@ -73,4 +76,21 @@
 
 1. **Новая бизнес-логика / системные функции WinAPI / API-клиенты (например, для будущей кнопки «ИИ-настройка»):** выносить в `core_v19.py` (или отдельный модуль уровня `L1`), не смешивая с вёрсткой Tkinter.
 2. **Новые строки интерфейса:** обязательно добавлять сразу в оба встроенных словаря (`ru` и `en`) в `LocalizationManager` (`core_v19.py`).
-3. **Смена версии:** при переходе на новую ветку переименовывать модули согласованно (`core_vNN.py`, `dialogs_vNN.py`, `main_vNN.py`) с обновлением `APP_VERSION` / `APP_RELEASE_DATE` в ядре и в `LauncherPPK.spec` (ветка `v19` — релиз `1.0.0-beta.7` от 02.01.2027).
+3. **Смена версии:** при переходе на новую ветку переименовывать модули согласованно (`core_vNN.py`, `dialogs_vNN.py`, `main_vNN.py`) с обновлением `APP_VERSION` / `APP_RELEASE_DATE` в ядре и в `LauncherPPK.spec` (ветка `v19` — финальный релиз `1.0.0` от 02.01.2027).
+
+---
+
+## 6. Автоматические тесты (финальный релиз 1.0.0)
+
+`tests/test_ui_audit.py` — 8 автотестов UI-аудита, **8/8 PASS** (отчёт `Test_Results/audit_report.md`):
+
+1. `test_assign_dialog_url_adaptive_fields` — скрытие «Аргументов» и UAC при выборе типа URL;
+2. `test_cancel_button_always_rightmost` — кнопка «Отмена» строго крайней справа;
+3. `test_esc_behavior_menus_and_dialogs` — послойное закрытие по `Esc` (сначала dropdown, затем диалог);
+4. `test_grid_switch_speed_2x2_5x5` — бенчмарк переключения сетки `2x2 -> 5x5 -> 2x2` (3 цикла, среднее `<= 150.0 мс`, метрики в разделе «Производительность» отчёта);
+5. `test_localization_all_views` — локализация всех видов интерфейса;
+6. `test_localization_auto_sync_new_keys` — автосинхронизация новых встроенных ключей в пользовательском `localization.json` без потери переводов;
+7. `test_native_menu_behavior` — поведение нативных меню `tk.Menu`;
+8. `test_themes_switching_all_views` — переключение трёх тем оформления.
+
+Изоляция: подмена `DATA_DIR` / `BASE_DIR` на `tempfile.TemporaryDirectory` (`unittest.mock.patch`), заглушки `subprocess` / `os.startfile` / `ShellExecuteW`, отключение трея, автозапуска и Single Instance, скрытый Tk (`root.withdraw()` + `root.destroy()` в `finally`).

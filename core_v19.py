@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LauncherPPK v19 — модуль ядра (core_v19.py), релиз 1.0.0-beta.5.
+LauncherPPK v19 — модуль ядра (core_v19.py), релиз 1.0.0.
 Содержит модели данных, 25 встроенных служб Windows 10/11, темы оформления,
 программную отрисовку иконок 18x18, миграцию и сохранение config.json,
 а также запуск служб, локальных программ/файлов и URL.
@@ -51,7 +51,7 @@ from urllib.parse import urlparse
 # Единые константы метаданных приложения
 APP_NAME = "LauncherPPK"
 APP_TITLE = APP_NAME  # оставлено для совместимости с main_v09
-APP_VERSION = "1.0.0-beta.7"
+APP_VERSION = "1.0.0"
 APP_RELEASE_DATE = "02.01.2027"
 APP_AUTHOR = "Peter Porai-Koshits"
 APP_SITE = "https://github.com/PPKSPB/LauncherPPK"

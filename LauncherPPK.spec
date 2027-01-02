@@ -32,7 +32,7 @@ exe = EXE(
                 # Примечание: PyInstaller 6.22.3 не имеет опции подавления
                 # сообщения "Failed to remove temporary directory" в EXE();
                 # опция hide_console неприменима при console=False.
-                # Мусор _MEI* подчищается в main_v17._cleanup_stale_mei_dirs().
+                # Мусор _MEI* подчищается в main_v19._cleanup_stale_mei_dirs().
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
